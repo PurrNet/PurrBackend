@@ -1,0 +1,22 @@
+{
+  "name": "@purrnet/backend-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for the PurrNet Backend Admin API: change a project's configuration from an AI assistant, with the admin key only.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "purrnet-backend-mcp": "dist/mcp/main.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "node ../node_modules/typescript/bin/tsc -p tsconfig.build.json",
+    "prepack": "npm run build"
+  }
+}

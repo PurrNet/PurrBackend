@@ -1,0 +1,7 @@
+# The harness image's own context rules (BuildKit reads <Dockerfile>.dockerignore before the repository's
+# .dockerignore, which lets in only what the deployed image needs).
+*
+!package.json
+!package-lock.json
+!src/
+!tools/stress/

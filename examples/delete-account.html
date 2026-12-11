@@ -1,0 +1,156 @@
+<!doctype html>
+<!--
+  A page where a player can delete their account without the game: the "web link resource" Google Play
+  asks for. Host it on your own site, set the values
+  below, and enter its address in Play Console.
+
+  It holds no secret: only the project's public key. The player signs in here with a sign-in method
+  that works on the web and deletes their own account with their own session. A player who only ever
+  played as a guest on a device has no such sign-in: they are sent to the in-game button on that device.
+  Never erase an account because someone sent its player id: a player id is not a secret (other players see
+  it in lobbies), so anyone could ask you to delete someone else's account.
+
+  Deleting is deliberately hard to do by accident: it sits in a "danger zone" at the bottom and the
+  button works only after the player has typed their account's name, the way a repository is deleted.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Delete your account</title>
+    <style>
+      body { font: 16px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 3rem auto; padding: 0 1rem; color: #1b1f24; }
+      label { display: block; margin: 0.75rem 0 0.25rem; }
+      input { width: 100%; padding: 0.5rem; font: inherit; box-sizing: border-box; }
+      button { margin-top: 1rem; padding: 0.6rem 1rem; font: inherit; cursor: pointer; }
+      button:disabled { opacity: 0.45; cursor: not-allowed; }
+      .danger-zone { margin-top: 2.5rem; padding: 1rem 1.25rem; border: 2px solid #b42318; border-radius: 8px; }
+      .danger-zone h2 { margin: 0 0 0.5rem; color: #b42318; font-size: 1.1rem; }
+      .danger { background: #b42318; color: white; border: 0; }
+      code { background: #f0f1f3; padding: 0.1rem 0.3rem; border-radius: 4px; user-select: all; }
+      #message { margin-top: 1rem; font-weight: 600; }
+      [hidden] { display: none; }
+    </style>
+  </head>
+  <body>
+    <h1>Delete your <span class="game"></span> account</h1>
+    <p>Sign in to the account you want to delete.</p>
+
+    <form id="sign-in">
+      <label for="username">Username</label>
+      <input id="username" autocomplete="username" required />
+      <label for="password">Password</label>
+      <input id="password" type="password" autocomplete="current-password" required />
+      <button type="submit">Sign in</button>
+    </form>
+
+    <div id="account" hidden>
+      <p>Signed in as <strong id="who"></strong>.</p>
+
+      <section class="danger-zone" aria-labelledby="danger-title">
+        <h2 id="danger-title">Danger zone: delete this account</h2>
+        <p>
+          This permanently deletes the account <strong class="name"></strong> and everything saved with it:
+          progress, purchases recorded on it, saved files. <strong>It cannot be undone</strong>, and nobody,
+          including us, can bring it back. <span id="retention"></span>
+        </p>
+        <label for="confirm">To confirm, type the account's name: <code class="name"></code></label>
+        <input id="confirm" autocomplete="off" spellcheck="false" />
+        <button id="delete" class="danger" disabled>I understand, delete this account</button>
+      </section>
+    </div>
+
+    <p id="message" role="status"></p>
+
+    <h2>No username and password?</h2>
+    <p>
+      If you only ever played as a guest, open the game and use <em>Settings &gt; Danger zone &gt; Delete this
+      account</em>. A guest account belongs to the device it was made on: reinstalling the game on that device
+      usually brings it back, so you can delete it there. Without the device we can't tell which guest account
+      was yours, so we can't delete one for you. Questions: <a class="contact"></a>.
+    </p>
+
+    <script>
+      // --- set these ---------------------------------------------------------
+      const GAME_NAME = "My Game by My Studio"; // Google Play: the page must name the app or developer
+      const PUBLIC_KEY = "pk_pub_..."; // the project's PUBLIC key; never a secret key
+      const SIGN_IN_URL = "https://purrnet.dev"; // where players sign in
+      const BACKEND_URL = "https://backend.purrnet.dev"; // PurrNet Backend
+      const CONTACT_EMAIL = "privacy@example.com";
+      // What you keep after deletion and why, or "" if nothing (it must match your privacy policy).
+      const RETENTION_NOTE = "";
+      // -----------------------------------------------------------------------
+
+      for (const el of document.querySelectorAll(".game")) el.textContent = GAME_NAME;
+      document.getElementById("retention").textContent = RETENTION_NOTE;
+      const contact = document.querySelector(".contact");
+      contact.textContent = CONTACT_EMAIL;
+      contact.href = "mailto:" + CONTACT_EMAIL;
+
+      const message = document.getElementById("message");
+      const confirmInput = document.getElementById("confirm");
+      const deleteButton = document.getElementById("delete");
+      const headers = { authorization: "Bearer " + PUBLIC_KEY, "content-type": "application/json" };
+      let session = null;
+      let accountName = null;
+
+      async function call(url, method, body) {
+        const response = await fetch(url, {
+          method,
+          headers: session ? { ...headers, "x-player-session": session } : headers,
+          body: body ? JSON.stringify(body) : undefined,
+        });
+        const answer = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(answer.error || "Something went wrong. Please try again.");
+        return answer;
+      }
+
+      document.getElementById("sign-in").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        message.textContent = "";
+        try {
+          const signedIn = await call(SIGN_IN_URL + "/api/lobby/auth", "POST", {
+            provider: "username-password",
+            credentials: {
+              mode: "login",
+              username: document.getElementById("username").value,
+              password: document.getElementById("password").value,
+            },
+          });
+          session = signedIn.sessionToken;
+          accountName = signedIn.displayName;
+          // textContent, never innerHTML: a display name is whatever its player typed.
+          document.getElementById("who").textContent = accountName;
+          for (const el of document.querySelectorAll(".name")) el.textContent = accountName;
+          document.getElementById("sign-in").hidden = true;
+          document.getElementById("account").hidden = false;
+        } catch (error) {
+          message.textContent = error.message;
+        }
+      });
+
+      // The button is dead until the name is typed exactly.
+      const confirmed = () => accountName !== null && confirmInput.value === accountName;
+      confirmInput.addEventListener("input", () => (deleteButton.disabled = !confirmed()));
+
+      deleteButton.addEventListener("click", async () => {
+        if (!confirmed()) return;
+        deleteButton.disabled = true;
+        message.textContent = "Deleting...";
+        try {
+          const result = await call(BACKEND_URL + "/api/player", "DELETE");
+          session = null;
+          accountName = null;
+          document.getElementById("account").hidden = true;
+          message.textContent =
+            result.kept > 0
+              ? "Your account has been deleted. Some records were kept as described above."
+              : "Your account and its data have been deleted.";
+        } catch (error) {
+          message.textContent = error.message;
+          deleteButton.disabled = !confirmed();
+        }
+      });
+    </script>
+  </body>
+</html>

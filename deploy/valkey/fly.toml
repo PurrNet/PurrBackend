@@ -1,0 +1,33 @@
+# The backend's own Valkey, next to it in iad, for its shared rate limits (PURR_BACKEND_VALKEY_URL). In its own
+# region because a Valkey elsewhere costs about 85 ms per rate-limit check, and a plain Fly app cannot be given a
+# second region without becoming two separate Valkeys.
+#
+# Deploy from this folder: fly deploy --depot=false --ha=false. The password is the secret VALKEY_PASSWORD
+# (fly secrets set -a purrnet-backend-valkey); the backend's URL secret carries the same one.
+#
+# No [http_service] or [[services]]: no public address, reachable only on the org's private network at
+# purrnet-backend-valkey.internal:6379 (WireGuard-encrypted, so Valkey speaks no TLS). No volume: rate-limit
+# windows last a minute, and a restart losing them only resets the current minute's counts.
+
+app = "purrnet-backend-valkey"
+primary_region = "iad"
+kill_signal = "SIGTERM"
+kill_timeout = "10s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[checks]
+  [checks.valkey]
+    type = "tcp"
+    port = 6379
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

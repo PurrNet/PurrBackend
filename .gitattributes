@@ -1,0 +1,4 @@
+# Shell scripts and the stores file run inside Linux containers (tools/stress): a CRLF checkout breaks them there.
+*.sh text eol=lf
+tools/stress/*.env text eol=lf
+tools/stress/Dockerfile text eol=lf

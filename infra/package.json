@@ -1,0 +1,30 @@
+{
+  "name": "purrnet-hosting-infra",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PurrNet-hosted functions: the AWS side (CDK)",
+  "license": "MIT",
+  "scripts": {
+    "build:deployer": "node scripts/build-deployer.mjs",
+    "check": "tsc --noEmit -p .",
+    "test": "tsx --test test/deployer.test.ts test/stack.test.ts test/guardrails.test.ts",
+    "synth": "cdk synth --profile purrnet-functions",
+    "diff": "cdk diff --profile purrnet-functions",
+    "synth:guardrails": "cdk synth -a \"npx tsx bin/guardrails.ts\" -o cdk.out.guardrails --quiet",
+    "diff:guardrails": "cdk diff -a \"npx tsx bin/guardrails.ts\" --profile purrnet-admin",
+    "deploy:guardrails": "npm run synth:guardrails && aws cloudformation deploy --template-file cdk.out.guardrails/PurrHostingGuardrails.template.json --stack-name PurrHostingGuardrails --profile purrnet-admin --region us-east-1 --no-fail-on-empty-changeset && aws cloudformation update-termination-protection --enable-termination-protection --stack-name PurrHostingGuardrails --profile purrnet-admin --region us-east-1"
+  },
+  "dependencies": {
+    "@aws-sdk/client-lambda": "3.1184.0",
+    "aws-cdk-lib": "2.278.0",
+    "cdk-nag": "3.1.0",
+    "constructs": "10.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "aws-cdk": "2.1149.0",
+    "esbuild": "0.28.2",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2"
+  }
+}

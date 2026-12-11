@@ -1,0 +1,27 @@
+{
+  "source": "playfab",
+  "playfab": { "titleId": "YOUR-TITLE-ID", "segmentId": "YOUR-ALL-PLAYERS-SEGMENT-ID" },
+  "backend": { "url": "https://backend.purrnet.dev", "scope": "staging" },
+  "match": { "steam": true },
+  "player": {
+    "data": [
+      { "from": "readOnly", "key": "Settings", "to": "settings" },
+      { "from": "readOnly", "key": "*", "to": "*" }
+    ],
+    "public": [],
+    "stats": { "Play Time": "playTime" },
+    "currencies": { "GC": "gold" },
+    "items": { "starter_pack_receipt": "starter.pack", "*": "*" }
+  },
+  "characters": {
+    "type": "characters",
+    "characterTypes": ["main"],
+    "data": [
+      { "from": "data", "key": "hotbar", "to": "hotbar" },
+      { "from": "readOnly", "key": "*", "to": "*" },
+      { "from": "internal", "key": "*", "to": "*" }
+    ],
+    "public": "playfab",
+    "stats": { "Level": "level", "Total XP": "totalXp", "Deaths": "deaths" }
+  }
+}

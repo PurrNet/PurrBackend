@@ -1,0 +1,90 @@
+# The backend on Fly. Secrets (database, bucket, keys) are set with `fly secrets set`, never here; README,
+# "Configuration", lists them all.
+
+app = "purrnet-backend"
+# Ashburn: next to the B2 bucket (us-east-005) and the database (Supabase us-east-1).
+primary_region = "iad"
+# SIGTERM closes the server and the pool (src/main.ts); Fly waits this long before killing the machine (default 5 s).
+# It must stay above every table: TOML puts a key under the last [table] above it, and Fly ignores deploy.kill_timeout.
+kill_timeout = "10s"
+
+[build]
+
+[env]
+  # Every request comes through Fly's proxy, so its header is the caller's address. Only true while
+  # backend.purrnet.dev stays DNS-only in Cloudflare: a proxied record would make this Cloudflare's address.
+  PURR_BACKEND_CLIENT_IP_HEADER = "fly-client-ip"
+  PURR_BACKEND_DATABASE_SCHEMA = "purr_backend"
+  # The Supabase pooler's own limit is shared by every client; keep instances x this well under it. Its client limit is
+  # 200 (compute Nano to Micro), but it opens only 15 connections to Postgres per role by default (the dashboard's
+  # pool size): 32 here lets requests queue at the pooler instead of in the backend, which carried 300 players where
+  # 8 carried 50 in the stress runs (tools/stress). Raising the Supabase pool size is the next step past ~400.
+  PURR_BACKEND_DATABASE_POOL_MAX = "32"
+  # Supabase's transaction pooler (port 6543): the role carries statement_timeout, checked at start.
+  PURR_BACKEND_DATABASE_POOLER = "transaction"
+  # PURR_BACKEND_VALKEY_URL (secret) is the backend's own purrnet-backend-valkey in iad (deploy/valkey), over Fly's
+  # private network, which is WireGuard-encrypted; that Valkey speaks no TLS. A Valkey in another region costs about
+  # 85 ms per rate-limit check.
+  PURR_BACKEND_VALKEY_TLS = "off"
+  # Where stores reach this service: payment webhook URLs and the web checkout's return page. The sealing key is a
+  # secret: PURR_BACKEND_SEALING_KEY, or its older name PURR_BACKEND_PAYMENTS_KEY; without either, every payment and
+  # functions route answers 503. Payments are off here whatever the key: PURR_BACKEND_PAYMENTS is not set; set it to
+  # "on" to take paid purchases.
+  PURR_BACKEND_PUBLIC_URL = "https://backend.purrnet.dev"
+  # PurrNet-hosted functions in the hosting account (infra/, stack PurrHosting). Secrets:
+  # PURR_BACKEND_HOSTING_ACCESS_KEY_ID / _SECRET_ACCESS_KEY (IAM user purr-backend-invoker) and PURR_BACKEND_EGRESS_KEY
+  # (its public key is the stack's egressPublicKey). Hosting still turns on per scope only by the admin key, after the
+  # website's hosting limits admit it.
+  PURR_BACKEND_HOSTING = "aws"
+  PURR_BACKEND_HOSTING_REGION = "us-east-1"
+  PURR_BACKEND_HOSTING_DEPLOYER = "purr-sys-deployer"
+  PURR_BACKEND_HOSTING_BASELINE = "1"
+  # The stack's BackendEgressAddress: the proxy's NAT gateway.
+  PURR_BACKEND_HOSTING_EGRESS_ADDRESSES = "184.196.126.251"
+  # PURR_BACKEND_STANDALONE_HOSTED_HOURS is set only with local identity (standalone keys, no website plan): this app
+  # uses the website's identity, whose plans set the hosted compute ceiling, and the backend refuses to start with it
+  # set.
+
+# Start the new machine, wait for /health, then stop the old one: no window without a machine.
+[deploy]
+  strategy = "bluegreen"
+
+[http_service]
+  internal_port = 47613
+  force_https = true
+  # Rate limits are shared through Valkey, but fall back to per machine while it is unreachable.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  # A hosted deploy answers only when the deployer is done (up to 285 s for a first deploy: the function's network
+  # interface), and nothing is sent meanwhile. Fly's proxy default idle timeout is not documented, so it is set here,
+  # above that with room.
+  [http_service.http_options]
+    idle_timeout = 600
+
+  # Requests at once per machine, as the proxy counts them: a bound below the app's own bounds on file bytes in
+  # flight, so the proxy stops sending before the process runs out of its 1 GiB.
+  # A non-file request holds at most its 256 KiB body; 300 of them is ~75 MiB, beside the app's 256 MiB of file bytes.
+  # Raise it if real traffic queues.
+  # Past soft_limit the proxy prefers another machine; at hard_limit it queues the request.
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 200
+    hard_limit = 300
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    # Startup migrates the schema.
+    grace_period = "30s"
+    method = "GET"
+    path = "/health"
+
+# Four shared vCPUs: 25% of a core guaranteed (Fly pools the quota across a machine's vCPUs), $8.78 a month. With 32
+# connections and production's 13 ms database round trips it carried 300 players at p95 235 ms using 17% of a core;
+# a performance-1x ($33) carried 400, where Supabase's 15 pooled connections stop every size; a shared-cpu-1x, 40-60
+# (the stress runs, tools/stress).
+[[vm]]
+  size = "shared-cpu-4x"
+  memory = "1024mb"

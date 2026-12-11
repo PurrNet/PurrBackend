@@ -1,0 +1,22 @@
+node_modules/
+.data/
+.env
+*.log
+.data-e2e/
+.data-demo/
+mcp/dist/
+.data-stress/
+# Each developer's own MCP servers: a tool setting, not part of the service.
+.mcp.json
+# Local notes and editor/assistant settings: kept locally, never tracked.
+/CLAUDE.md
+/AGENTS.md
+/docs/
+/.claude/
+/notes/
+# Local scripts that need a checkout of the PurrNet website.
+/scripts/
+# The CDK's cache of context lookups and each operator's own context values (account ids): made locally.
+/infra/cdk.context.json
+# Runs only beside a checkout of the PurrNet website: local only.
+/test/website-contract.test.ts

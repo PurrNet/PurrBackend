@@ -1,0 +1,32 @@
+{
+  "name": "purrnet-backend",
+  "private": true,
+  "version": "0.0.1",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.11 <25"
+  },
+  "scripts": {
+    "dev": "node --watch src/main.ts",
+    "start": "node src/main.ts",
+    "mcp": "node mcp/main.ts",
+    "probe": "node src/probe-main.ts",
+    "prune-versions": "node src/prune-versions-main.ts",
+    "proxy": "node src/proxy-main.ts",
+    "egress-key": "node tools/egress-key.ts",
+    "stress": "node tools/stress/main.ts",
+    "playfab-import": "node tools/playfab-import/main.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "check": "tsc --noEmit",
+    "test:integration": "node --env-file=test/integration.env --test test/production.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}
