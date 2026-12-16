@@ -11889,8 +11889,8 @@ export function createApp(deps: AppDeps): App {
     return new HttpError(
       503,
       `"${name}" was not run: the PurrNet website could not be asked whether this project may run cloud code now (it may be ` +
-        "deleted or its backend service lapsed), so scheduled and rule runs wait for its answer; nothing was called or " +
-        `changed, and the run is tried again. If it lasts, ${supportLine(support)}`,
+        "deleted or its backend service lapsed), so nothing was called or changed. Scheduled and rule runs are tried again by " +
+        `themselves; anything else can be sent again. If it lasts, ${supportLine(support)}`,
       { code: "function_allowance_unavailable" }
     );
   }
@@ -12120,6 +12120,10 @@ export function createApp(deps: AppDeps): App {
     event?: { rule: string; envelope: EventEnvelope; generation?: string } | null;
     /** A worker's call (a rule's delivery, a scheduled run): waits for its scope's hosted place (`hostedPlace`). */
     queued?: boolean;
+    /** The website's own call (`websiteFunctionCall`): no key was resolved for it, so it needs the allowance's answer. */
+    website?: boolean;
+    /** The website stops something the studio pays for: a spent month of calls does not refuse it at their endpoint. */
+    cleanup?: boolean;
   };
   type FunctionAnswer = { kind: "result"; result: unknown } | { kind: "error"; error: string };
 
@@ -12139,13 +12143,15 @@ export function createApp(deps: AppDeps): App {
       // A lapsed backend service: the project is read-only and code writes. Nothing of it runs until it is renewed; a
       // schedule's or rule's run refused for it is not its failure either (`NOT_RUN_OUTCOMES`).
       if (!month.allowed && "lapsed" in month) throw backendServiceLapsed(fn.name);
-      // A worker's run (a schedule's, a rule's delivery) has no request `resolve` checked: the allowance answer is the
+      // A worker's run (a schedule's, a rule's delivery), or the website's own call, has no request `resolve` checked: the allowance answer is the
       // only word on a lapse or a deletion, so without the website's answer now it does not run.
       // Not its failure (`NOT_RUN_OUTCOMES`): it is tried again.
-      if (month.allowed && month.unverified && call.queued === true && (call.schedule !== null || call.event)) {
+      if (month.allowed && month.unverified && (call.website === true || (call.queued === true && (call.schedule !== null || call.event)))) {
         throw allowanceUnavailable(fn.name);
       }
-      if (!month.allowed) {
+      // Clean up goes on in a spent month, but only at a studio's own endpoint: that answer says nothing of hosted
+      // compute or a suspension, which hosted code is always held to.
+      if (!month.allowed && (call.cleanup !== true || "kind" in registry.endpoint)) {
         const retryAfter = Math.max(1, Math.ceil((Date.parse(month.resetsAt) - now().getTime()) / 1000));
         throw new HttpError(
           429,
@@ -12160,7 +12166,7 @@ export function createApp(deps: AppDeps): App {
         // The month's hosted compute at its ceiling (10 times the plan's fair-use line, the website's): hosted code we
         // pay for stops until the month turns. A studio's endpoint costs us nothing and is never held to it. A ceiling
         // kept from a month that has turned no longer counts.
-        const compute = month.compute;
+        const compute = month.allowed ? month.compute : undefined;
         // A site admin's suspension of hosting for the project or its account: nothing hosted runs until it is lifted.
         if (compute?.suspended) throw hostingSuspended(fn.name);
         const computeResets = compute ? Date.parse(compute.resetsAt) : NaN;
@@ -12687,6 +12693,57 @@ export function createApp(deps: AppDeps): App {
     return json({ publisherId, remaining }, remaining === 0 ? 200 : 202);
   }
 
+  /**
+   * POST /api/internal/functions/call { projectId, scope, function, args, cleanup? }: the website calling one of the studio's
+   * functions for something it decided itself (a lobby's game needs a server started or stopped). It is a server's
+   * call for no player, with no grant, and only of a function closed to players (`callers: "servers"`): one they could
+   * call themselves would skip the website's own limits. Same allowance, limits and answers as
+   * `POST /api/server/functions/<name>`, but `cleanup: true` (stopping what an earlier call started) still reaches
+   * a studio's own endpoint in a month whose calls are spent. Never retried here.
+   */
+  async function websiteFunctionCall(request: Request): Promise<Response> {
+    requireWebsite(request);
+    if (request.method !== "POST") throw methodNotAllowed("POST");
+    const body = await readJsonObject(request, limits.maxJsonBodyBytes);
+    onlyFields(body, ["projectId", "scope", "function", "args", "cleanup"]);
+    const { projectId, function: name } = body;
+    if (typeof projectId !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(projectId)) {
+      throw new HttpError(400, "projectId must be the project's id: 1-64 letters, digits or -", { code: "invalid_project_id" });
+    }
+    const scope = typeof body.scope === "string" ? normalizeScope(body.scope) : null;
+    if (!scope) throw new HttpError(400, INVALID_SCOPE_MESSAGE, { code: "invalid_scope" });
+    const { cleanup = false } = body;
+    if (typeof cleanup !== "boolean") throw new HttpError(400, "cleanup must be true or false", { code: "invalid_cleanup" });
+    const project: ProjectContext = { projectId, scope, ownerId: scopedOwnerId(projectId, scope) };
+
+    const key = requireFunctions();
+    const { registry, keys, record, hosted } = await functionSetupOf(project.ownerId);
+    const fn = registry?.functions.find((f) => f.name === name);
+    if (!registry || !fn || callersOf(fn) !== "servers") {
+      throw new HttpError(404, 'No such function in this project and scope whose callers are "servers"', { code: "function_not_found" });
+    }
+    const signing = keys.find((k) => k.id === registry.endpoint.signingKeyId);
+    if (!signing) {
+      console.error(`[backend] the functions of ${project.ownerId} name a signing key they do not hold`);
+      throw functionSettingsUnreadable();
+    }
+    const args = body.args === undefined ? null : body.args;
+    const argsBytes = Buffer.byteLength(JSON.stringify(args));
+    if (argsBytes > fn.argsMaxBytes) {
+      throw new HttpError(413, `args is ${argsBytes} bytes as JSON, more than "${fn.name}" takes (argsMaxBytes: ${fn.argsMaxBytes}); the function was not called`, {
+        code: "function_args_too_large",
+        limit: fn.argsMaxBytes,
+      });
+    }
+    const outcome = await invokeFunction({
+      project, registry, record, hosted, signing, fn, key, caller: "server", playerId: null, args, argsBytes, schedule: null, website: true, cleanup,
+    });
+    if (outcome.kind === "error") {
+      throw new HttpError(422, `The function refused the call: ${outcome.error}`, { code: "function_error", functionError: outcome.error });
+    }
+    return json({ result: outcome.result });
+  }
+
   async function route(request: Request, info: RequestInfo): Promise<Response> {
     let parts: string[];
     try {
@@ -12708,6 +12765,7 @@ export function createApp(deps: AppDeps): App {
     // The website's own calls: its shared secret alone, checked before any key could be resolved.
     if (path === "api/internal/projects/teardown") return projectTeardown(request);
     if (path === "api/internal/publishers/teardown") return publisherTeardown(request);
+    if (path === "api/internal/functions/call") return websiteFunctionCall(request);
 
     // Payments: where a web checkout returns to (static), and a store's notifications (no key: the store's signature).
     if (path === "payments/done") return paymentDone(request);

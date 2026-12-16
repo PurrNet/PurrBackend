@@ -117,6 +117,7 @@ async function setup(
     /** A standalone deployment's hosted compute per project and month (`PURR_BACKEND_STANDALONE_HOSTED_HOURS`), in ms. */
     standaloneMs?: number;
     allowance?: FunctionAllowance;
+    websiteSecret?: string;
     unverifiedPerHour?: number;
     slotWaitMs?: number;
     /**
@@ -161,6 +162,7 @@ async function setup(
     now: () => clock.now,
     hostingEgressAddresses: [PROXY_ADDRESS],
     ...(options.usage ? { usage: options.usage } : {}),
+    ...(options.websiteSecret ? { websiteSecret: options.websiteSecret } : {}),
     ...(options.allowance ? { functionAllowance: options.allowance } : {}),
     payments: { key: null, http: async () => { throw new Error("no stores here"); }, publicUrl: "https://backend.example.test" },
     functions: {
@@ -716,6 +718,24 @@ test("a suspended project's hosted calls are refused before they run: 403 hostin
 });
 
 // A standalone deployment (local identity) on AWS has no website allowance, so it has a compute ceiling of its own.
+test("the website's clean up is no way past hosted code's limits: a spent month, the ceiling and a suspension still refuse it", async () => {
+  const secret = "w".repeat(48);
+  const verdict: { now: FunctionAllowanceVerdict } = { now: { allowed: false, scope: "project", used: 10, limit: 10, resetsAt: RESETS } };
+  const h = await setup({ allowance: { check: async () => verdict.now, month: async () => null }, websiteSecret: secret });
+  await deploy(h, "1", [{ name: "gameHost", callers: "servers" }]);
+  const stop = () => call(h.app, "POST", "/api/internal/functions/call", {
+    key: secret, body: { projectId: "p1", scope: "production", function: "gameHost", args: {}, cleanup: true },
+  });
+  assert.equal((await stop()).body.code, "function_quota_exceeded");
+  verdict.now = computeVerdict(10, 10);
+  assert.equal((await stop()).body.code, "hosting_compute_exceeded");
+  verdict.now = { allowed: true, compute: { used: 0, limit: 10, resetsAt: RESETS, suspended: true } };
+  assert.equal((await stop()).body.code, "hosting_suspended");
+  assert.equal(h.invoked.length, 0);
+  verdict.now = computeVerdict(0, 1_000_000);
+  assert.equal((await stop()).status, 200);
+});
+
 test("a standalone deployment holds each project's hosted compute to its monthly ceiling: 429 hosting_compute_exceeded until the month turns", async () => {
   const h = await setup({ standaloneMs: 3000 });
   await deploy(h, "1");

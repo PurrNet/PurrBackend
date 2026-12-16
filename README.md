@@ -581,7 +581,8 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 403 | `deploy_not_allowed` | a request with `X-Purr-Deploy` anywhere but GET or PUT `/api/admin/functions`; it is never sent on to the identity service | |
 | 401 | `website_secret_invalid` | an internal route (`/api/internal/...`, the website's own calls) without the website's shared secret as `Authorization: Bearer`; no key or grant is taken there | |
 | 503 | `internal_unavailable` | an internal route on a deployment without website identity: it takes no call from the website | |
-| 400 | `invalid_project_id` | `POST /api/internal/projects/teardown`: `projectId` is not a project id (1-64 letters, digits or -) | |
+| 400 | `invalid_cleanup` | `POST /api/internal/functions/call`: `cleanup` is not true or false | |
+| 400 | `invalid_project_id` | `POST /api/internal/projects/teardown` or `/functions/call`: `projectId` is not a project id (1-64 letters, digits or -) | |
 | 503 | `purge_unavailable` | `POST /api/internal/projects/teardown` or `/publishers/teardown` on a deployment with no purge for its stores: nothing was done, and the website asks again | |
 | 400 | `invalid_publisher_id` | `POST /api/internal/publishers/teardown`: `publisherId` is not a publisher id (1-64 letters, digits, _ or -) | |
 | 401 | `deploy_token_invalid` | the deploy token is not GitHub's, not for this backend's audience (its public address), not current, or not a JWT (the same answer for each) | |
