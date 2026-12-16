@@ -11089,7 +11089,8 @@ export function createApp(deps: AppDeps): App {
 
   /**
    * The studio's allowed hosts for one call: those of a function only servers may call. One players may call reaches the
-   * backend alone, so no player can make it send anything anywhere.
+   * backend alone, so a player's call sends nothing anywhere (a studio's own event rule may still call a servers-only
+   * one).
    */
   function allowedHostsFor(fn: FunctionDefinition, record: FunctionSettingsRecord | null): string[] {
     if (callersOf(fn) !== "servers" || !record?.hosting) return [];

@@ -101,7 +101,7 @@ test("only an exact public name is a host: refused by what is wrong, and nothing
   const bad: unknown[] = [
     "https://api.provider.example", "api.provider.example/v1", "api.provider.example:443", "api.provider.example.", "*.provider.example", "API.Provider.example",
     "203.0.113.7", "[2001:db8::1]", "localhost", "", " ", "user@api.provider.example", "api_x.provider.example", 7, null, `${"a".repeat(60)}.${"b".repeat(60)}.example`,
-    BACKEND, "purrnet.dev", "www.purrnet.dev",
+    BACKEND, "purrnet.dev", "www.purrnet.dev", "purrservers.com", "eu.purrservers.com",
   ];
   for (const host of bad) {
     const res = await call(h.app, "PUT", HOSTS, { body: { hosts: ["ok.example", host] } });

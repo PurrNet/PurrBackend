@@ -73,7 +73,7 @@ export function isEgressHost(host: string): boolean {
  * address, so our services would take them all for one caller, and the backend is reached with its call's grant alone.
  */
 export function isAllowableHost(host: string): boolean {
-  return host.length <= MAX_ALLOWED_HOST_LENGTH && isEgressHost(host) && !/(^|\.)purrnet\.dev$/.test(host);
+  return host.length <= MAX_ALLOWED_HOST_LENGTH && isEgressHost(host) && !/(^|\.)(purrnet\.dev|purrservers\.com)$/.test(host);
 }
 
 /**
