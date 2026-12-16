@@ -236,6 +236,7 @@ test("a game server's key cannot change configuration: a leaked secret key does 
       ["GET", "/api/admin/functions/usage"],
       ["GET", "/api/admin/functions/secrets"], ["PUT", "/api/admin/functions/secrets/API_TOKEN"], ["DELETE", "/api/admin/functions/secrets/API_TOKEN"],
       ["GET", "/api/admin/functions/hosting"], ["PUT", "/api/admin/functions/hosting"], ["DELETE", "/api/admin/functions/hosting"],
+      ["GET", "/api/admin/functions/hosts"], ["PUT", "/api/admin/functions/hosts"],
       ["GET", "/api/admin/functions/schedules"], ["PUT", "/api/admin/functions/schedules"], ["DELETE", "/api/admin/functions/schedules"],
       ["POST", "/api/admin/functions/schedules/weekly/run"], ["GET", "/api/admin/functions/schedules/weekly/runs"],
       ["GET", "/api/admin/events/rules"], ["PUT", "/api/admin/events/rules"], ["DELETE", "/api/admin/events/rules"],

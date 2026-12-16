@@ -212,7 +212,7 @@ test("tools/list names every admin tool, and marks which ones only read", async 
     "get_payments_schema", "list_payment_providers", "get_payment_provider", "set_payment_provider", "delete_payment_provider",
     "test_payment_provider", "get_functions_schema", "get_functions", "get_functions_usage", "set_functions", "delete_functions", "delete_signing_key",
     "list_function_secrets", "delete_function_secret", "get_deploy_trust", "set_deploy_trust", "delete_deploy_trust",
-    "get_hosting", "set_hosting", "set_rollback_floor", "delete_hosting",
+    "get_hosting", "set_hosting", "set_rollback_floor", "get_allowed_hosts", "set_allowed_hosts", "delete_hosting",
     "get_schedules", "set_schedules", "delete_schedules", "run_schedule", "get_schedule_runs",
     "get_events_schema", "get_rules", "check_rules", "set_rules", "delete_rules", "test_rule", "resume_rule", "get_rule_runs",
     "get_analytics", "set_analytics", "delete_analytics"]) {
@@ -330,6 +330,14 @@ test("the functions tools preview production, save elsewhere at once, and never 
   assert.equal((await run("set_rollback_floor", { scope: "editor", version: "3", confirm: true })).isError, true, "not a kept version");
   const cleared = await run("set_rollback_floor", { scope: "editor", version: null, confirm: true });
   assert.deepEqual([cleared.isError, cleared.body.rollbackFloor, cleared.body.hosting], [false, null, { deployFrom: "editor" }]);
+  // The allowed hosts: previewed in every scope, then replaced whole.
+  const hostsPreview = await run("set_allowed_hosts", { scope: "editor", hosts: ["api.provider.example"] });
+  assert.deepEqual([hostsPreview.body.changed, hostsPreview.body.needsConfirm, hostsPreview.body.current], [false, true, []]);
+  assert.deepEqual((await run("get_allowed_hosts", { scope: "editor" })).body.hosts, []);
+  assert.deepEqual((await run("set_allowed_hosts", { scope: "editor", hosts: ["api.provider.example"], confirm: true })).body.hosts, ["api.provider.example"]);
+  assert.equal((await run("set_allowed_hosts", { scope: "editor", hosts: ["https://api.provider.example"], confirm: true })).isError, true);
+  assert.equal((await run("set_allowed_hosts", { scope: "editor", hosts: "api.provider.example", confirm: true })).isError, true, "a list, not text");
+  assert.deepEqual((await run("get_allowed_hosts", { scope: "editor" })).body.hosts, ["api.provider.example"]);
   assert.deepEqual((await run("delete_hosting", { scope: "editor" })).body.needsConfirm, true);
   assert.equal((await run("delete_hosting", { scope: "editor", confirm: true })).body.deleted, true);
 

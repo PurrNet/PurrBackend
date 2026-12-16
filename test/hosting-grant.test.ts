@@ -308,6 +308,7 @@ test("a hosting grant reaches no admin, server, player, support or erasure route
     for (const [method, path] of [
       ["GET", "/api/admin/policy"], ["GET", "/api/admin/functions"], ["PUT", "/api/admin/functions"], ["GET", "/api/admin/functions/hosting"],
       ["PUT", "/api/admin/functions/hosting"], ["DELETE", "/api/admin/functions/hosting"], ["GET", "/api/admin/functions/secrets"],
+      ["GET", "/api/admin/functions/hosts"], ["PUT", "/api/admin/functions/hosts"],
       ["PUT", "/api/admin/functions/secrets/API_TOKEN"], ["PUT", "/api/admin/functions/github"], ["PUT", "/api/admin/functions/schedules"],
       ["GET", "/api/admin/config-log"],
     ] as const) {
