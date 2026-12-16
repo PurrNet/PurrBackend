@@ -4,7 +4,8 @@ import { connect, createServer, type AddressInfo, type Server, type Socket } fro
 import { test } from "node:test";
 import { egressKeysFromSeed, mintEgressToken, type EgressToken } from "../src/hosting/egress.ts";
 import { inAddressRange, parseAddressRange, type ResolvedAddress } from "../src/outbound/http.ts";
-import { createEgressProxy, DEFAULT_EGRESS_LIMITS, loadProxyConfig, type EgressProxyOptions } from "../src/proxy/egress-proxy.ts";
+import { createSocket } from "node:dgram";
+import { createEgressProxy, createResolve, DEFAULT_EGRESS_LIMITS, loadProxyConfig, type EgressProxyOptions } from "../src/proxy/egress-proxy.ts";
 
 // The egress proxy: the one way hosted code reaches
 // anything. CONNECT to port 443 of a host its call's egress token names, resolved once by the proxy to public
@@ -796,5 +797,50 @@ test("each of the proxy's tasks enforces its share of a project's budget, so all
   } finally {
     for (const socket of open) socket.destroy();
     for (const p of tasks) await p.close();
+  }
+});
+
+/** A nameserver on 127.0.0.1: "quiet" names get no answer, any other name is 203.0.113.9 with no IPv6 address. */
+async function nameserver() {
+  const server = createSocket("udp4");
+  server.on("message", (query, from) => {
+    const labels = query.subarray(12);
+    let end = 0;
+    while (labels[end] !== 0) end += labels[end] + 1;
+    if (labels.subarray(0, end).includes("quiet")) return;
+    const isA = labels.readUInt16BE(end + 1) === 1;
+    const header = Buffer.from([query[0], query[1], 0x81, 0x80, 0, 1, 0, isA ? 1 : 0, 0, 0, 0, 0]);
+    const record = Buffer.from([0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 9]);
+    server.send(Buffer.concat([header, labels.subarray(0, end + 5), ...(isA ? [record] : [])]), from.port, from.address);
+  });
+  server.bind(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
+
+test("names whose nameserver never answers hold up nobody else's, and are given up before the connect timeout", async () => {
+  const dns = await nameserver();
+  try {
+    const resolve = createResolve([`127.0.0.1:${dns.address().port}`]);
+    const started = Date.now();
+    const quiet = Promise.allSettled(Array.from({ length: 40 }, (_, i) => resolve(`quiet${i}.example.test`)));
+    assert.deepEqual(await resolve("provider.example.test"), [{ address: "203.0.113.9", family: 4 }]);
+    assert.ok(Date.now() - started < 1_000, "answered while 40 others wait");
+    assert.ok((await quiet).every((answer) => answer.status === "rejected"));
+    assert.ok(Date.now() - started < DEFAULT_EGRESS_LIMITS.connectTimeoutMs);
+  } finally {
+    dns.close();
+  }
+});
+
+test("a tunnel's log line says which address it went to, so a complaint about one finds its project", async () => {
+  const p = await proxyWith();
+  try {
+    const { socket } = await tunnel(p.port, `${HOST}:443`, tokenFor());
+    socket.destroy();
+    for (let i = 0; i < 100 && p.logs.length === 0; i++) await new Promise((done) => setTimeout(done, 10));
+    assert.match(p.logs[0], /tunnel project=p1 host=backend\.example\.test address=127\.0\.0\.1 /);
+  } finally {
+    await p.close();
   }
 });

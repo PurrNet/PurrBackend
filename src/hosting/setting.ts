@@ -1,4 +1,5 @@
 import { SIGNING_KEY_ID_RE } from "../functions/registry.ts";
+import { isAllowableHost, MAX_ALLOWED_HOSTS } from "./egress.ts";
 
 // Whether PurrNet hosts a scope's functions, and who may deploy them. Set by the
 // admin key alone: turning hosting on is what moves a scope from a studio's endpoint to hosted code, so it decides who
@@ -16,6 +17,11 @@ export interface HostingSetting {
    * limits (local identity), or a place taken before reservations.
    */
   reservation: string | null;
+  /**
+   * The hosts the scope's servers-only functions may reach besides the backend (`PUT /api/admin/functions/hosts`); absent
+   * when none. Part of hosting's own setting: turned off, they go with it.
+   */
+  allowedHosts?: string[];
 }
 
 /**
@@ -47,16 +53,20 @@ export function mayDeploy(setting: HostingSetting, from: "editor" | "github"): b
 export function readHostingRecord(text: string): HostingRecord {
   const parsed: unknown = JSON.parse(text);
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("a hosting setting in an unknown form");
-  const { off, deployFrom, signingKeyId, reservation = null, ...rest } = parsed as Record<string, unknown>;
+  const { off, deployFrom, signingKeyId, reservation = null, allowedHosts, ...rest } = parsed as Record<string, unknown>;
   if (Object.keys(rest).length > 0 || !isReservation(reservation)) throw new Error("a hosting setting in an unknown form");
   if (off === true) {
-    if (deployFrom !== undefined || signingKeyId !== undefined) throw new Error("a hosting setting in an unknown form");
+    if (deployFrom !== undefined || signingKeyId !== undefined || allowedHosts !== undefined) throw new Error("a hosting setting in an unknown form");
     return { setting: null, kept: { reservation } };
   }
   if (off !== undefined || !isDeploySource(deployFrom) || typeof signingKeyId !== "string" || !SIGNING_KEY_ID_RE.test(signingKeyId)) {
     throw new Error("a hosting setting in an unknown form");
   }
-  return { setting: { deployFrom, signingKeyId, reservation }, kept: null };
+  if (allowedHosts === undefined) return { setting: { deployFrom, signingKeyId, reservation }, kept: null };
+  if (!Array.isArray(allowedHosts) || allowedHosts.length === 0 || allowedHosts.length > MAX_ALLOWED_HOSTS || !allowedHosts.every((host) => typeof host === "string" && isAllowableHost(host))) {
+    throw new Error("a hosting setting with hosts that are none");
+  }
+  return { setting: { deployFrom, signingKeyId, reservation, allowedHosts }, kept: null };
 }
 
 /** What the row's `hosting` stores for hosting turned off while a hosted version still serves: the place it keeps. */

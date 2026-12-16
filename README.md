@@ -362,8 +362,10 @@ A studio writes server functions and the game or its servers call them by name. 
 - **Hosted by PurrNet.** Alternatively a scope can deploy C# source that the hosting platform builds and runs
   (`/api/hosting/deploy`, `rollback`, `versions`, `logs`; `/api/admin/functions/hosting` turns it on and sets who may
   deploy). Hosted code reaches the network only through the egress proxy, with a per-call token; it gets the studio's
-  write-only secrets (`/api/admin/functions/secrets`) in each call. Locally, `PURR_BACKEND_DEV_HOSTING=on` runs
-  deploys on this machine.
+  write-only secrets (`/api/admin/functions/secrets`) in each call. Functions only servers may call can also reach up to
+  5 outside hosts the admin key names (`PUT /api/admin/functions/hosts`, `{ "hosts": ["api.example.com"] }`: exact names,
+  https on port 443), for example a game server provider's API. Functions players may call reach the backend alone.
+  Locally, `PURR_BACKEND_DEV_HOSTING=on` runs deploys on this machine.
 - **Deploying from GitHub** needs no stored key: the admin key sets a deploy trust (repository id, name, exact ref,
   optional environment), and a workflow sends GitHub's OIDC token with `X-Purr-Deploy: github`.
 - **Scheduled functions** (`/api/admin/functions/schedules`): `cron`, `everyMinutes` or once `at`, run once across
@@ -554,6 +556,8 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 403 | `hosting_suspended` | a site admin on the website suspended PurrNet hosting for the project or its owner's account: turning hosting on is refused (nothing turned on), and every hosted call, a server's, a schedule's and a rule's included, is refused before it runs (never counted toward a schedule's or rule's pause), and a GitHub deploy token's PUT `/api/admin/functions` and `POST /api/hosting/deploy` deploy nothing. Contact PurrNet support | |
 | 403 | `hosting_account_too_new` | turning hosting on for a free project whose owner's account is younger than the website's minimum age (24 hours today); nothing was turned on. Turn it on again once the account is that old, or put the project on a plan | `hours` |
 | 409 | `hosting_turning_on` | another request is turning hosting on for the same scope right now; nothing was changed: look again in a moment | |
+| 400 | `invalid_host` | an entry of `PUT /api/admin/functions/hosts` is not one exact lower-case host name of at most 100 characters (no `https://`, port, path, `*` or address), is one of PurrNet's own, or is named twice; nothing was changed | `field` (`hosts[1]`) |
+| 400 | `too_many_hosts` | more hosts than a scope may allow | `field`, `limit` |
 | 403 | `deploy_source_not_allowed` | a deploy from the editor or GitHub when the scope's `deployFrom` does not allow it | |
 | 400 | `invalid_source` | a deploy's source is not 1 to 200 files of relative `.cs` paths and text, no path twice, 1 MB of text together | `field` |
 | 400 | `invalid_replaces` | a deploy's or rollback's `replaces` is not a version number or null | `field` |

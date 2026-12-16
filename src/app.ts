@@ -235,7 +235,7 @@ import {
 } from "./ports.ts";
 import { createMemoryOpenCalls } from "./local/open-calls.ts";
 import { boundedLogLines, MAX_LOG_JSON_BYTES, MAX_LOGS_PER_SUBJECT } from "./functions/logs.ts";
-import { egressHostsFor, mintEgressToken } from "./hosting/egress.ts";
+import { egressHostsFor, isAllowableHost, MAX_ALLOWED_HOST_LENGTH, MAX_ALLOWED_HOSTS, mintEgressToken } from "./hosting/egress.ts";
 import { newSigningKey, SIGNATURE_HEADER, signatureHeader, type SigningKey } from "./functions/signing.ts";
 import { GRANT_PREFIX, grantKey, mintGrant, readGrant } from "./functions/grant.ts";
 import { jsonStream } from "./json-stream.ts";
@@ -10089,6 +10089,7 @@ export function createApp(deps: AppDeps): App {
 
     if (rest.length === 1 && rest[0] === "github") return deployTrustAdmin(request, project, key);
     if (rest.length === 1 && rest[0] === "hosting") return hostingAdmin(request, project, key);
+    if (rest.length === 1 && rest[0] === "hosts") return allowedHostsAdmin(request, project);
     if (rest[0] === "schedules") return schedulesAdmin(request, project, rest.slice(1));
     if (rest[0] === "secrets" && rest.length <= 2) return functionSecretsAdmin(request, project, rest.slice(1));
 
@@ -10994,7 +10995,8 @@ export function createApp(deps: AppDeps): App {
         reservation = await admitHosting(admission, project, asked);
         if (setup.keptPlace === null && reservation === asked) taken = asked;
       }
-      const hosting: HostingSetting = { deployFrom: body.deployFrom, signingKeyId, reservation };
+      const allowedHosts = setup.hosting?.allowedHosts;
+      const hosting: HostingSetting = { deployFrom: body.deployFrom, signingKeyId, reservation, ...(allowedHosts ? { allowedHosts } : {}) };
       const saved = await functionSettings
         .put(
           owner,
@@ -11036,6 +11038,63 @@ export function createApp(deps: AppDeps): App {
       return json({ deleted: true, ...hostingView({ ...setup, hosting: null }) });
     }
     throw methodNotAllowed("GET", "PUT", "DELETE");
+  }
+
+  /**
+   * `/api/admin/functions/hosts`: the hosts the scope's hosted functions may reach besides the backend, a game server
+   * provider's API for example. The admin key alone, so whoever may deploy code never decides where it can send what it
+   * holds. Exact names, port 443, through the proxy; a change holds from the next call.
+   */
+  async function allowedHostsAdmin(request: Request, project: ProjectContext): Promise<Response> {
+    const owner = project.ownerId;
+    const view = (hosts: string[]) => json({ hosts, limit: MAX_ALLOWED_HOSTS });
+    if (request.method === "GET") {
+      queryOf(request, []);
+      return view((await functionSetupOf(owner)).hosting?.allowedHosts ?? []);
+    }
+    if (request.method !== "PUT") throw methodNotAllowed("GET", "PUT");
+    const body = await readJsonObject(request, limits.maxJsonBodyBytes);
+    onlyFields(body, ["hosts"]);
+    if (!Array.isArray(body.hosts)) {
+      throw new HttpError(400, 'hosts must be a list of host names, such as ["api.example.com"]; [] for none', { code: "invalid_host", field: "hosts" });
+    }
+    if (body.hosts.length > MAX_ALLOWED_HOSTS) {
+      throw new HttpError(400, `A scope allows at most ${MAX_ALLOWED_HOSTS} hosts`, { code: "too_many_hosts", field: "hosts", limit: MAX_ALLOWED_HOSTS });
+    }
+    const hosts = body.hosts.map((host: unknown, index: number) => {
+      if (typeof host !== "string" || !isAllowableHost(host) || egressHostsFor(functionsPublicUrl).includes(host)) {
+        throw new HttpError(
+          400,
+          `hosts[${index}] must be one exact host name in lower case, such as "api.example.com": no https://, port, path, * or ` +
+            `address, at most ${MAX_ALLOWED_HOST_LENGTH} characters, and not one of PurrNet's own`,
+          { code: "invalid_host", field: `hosts[${index}]` }
+        );
+      }
+      return host;
+    });
+    if (new Set(hosts).size !== hosts.length) throw new HttpError(400, "hosts names a host twice", { code: "invalid_host", field: "hosts" });
+    const setup = await functionSetupOf(owner);
+    if (!setup.record || !setup.hosting) throw hostingNotEnabled();
+    const { allowedHosts: before = [], ...rest } = setup.hosting;
+    const hosting: HostingSetting = hosts.length > 0 ? { ...rest, allowedHosts: hosts } : rest;
+    const saved = await functionSettings.put(owner, settingsWith(owner, setup.record, { hosting: JSON.stringify(hosting) }), {
+      at: now().toISOString(),
+      expected: setup.record.revision,
+    });
+    if (!saved) throw new HttpError(409, "The function settings changed while this saved them; nothing was changed: send it again", { code: "settings_changed" });
+    console.log(`[backend] admin: hosted functions of ${owner} may reach ${hosts.length === 0 ? "the backend alone" : hosts.join(", ")} (was ${before.length === 0 ? "the backend alone" : before.join(", ")})`);
+    await recordChange(request, project, owner, { area: "hosting", action: "replaced", key: "allowed-hosts" });
+    return view(hosts);
+  }
+
+  /**
+   * The studio's allowed hosts for one call: those of a function only servers may call. One players may call reaches the
+   * backend alone, so a player's call sends nothing anywhere (a studio's own event rule may still call a servers-only
+   * one).
+   */
+  function allowedHostsFor(fn: FunctionDefinition, record: FunctionSettingsRecord | null): string[] {
+    if (callersOf(fn) !== "servers" || !record?.hosting) return [];
+    return readHostingRecord(record.hosting).setting?.allowedHosts ?? [];
   }
 
   /**
@@ -12283,15 +12342,15 @@ export function createApp(deps: AppDeps): App {
       // Hosted code gets the scope's secrets with each call; they never rest in the hosting account. A
       // studio's own endpoint keeps its secrets on its own host and gets none of these.
       ...(hostedAt ? { secrets: Object.fromEntries(secretsOf(owner, call.record).map((s) => [s.name, s.value])) } : {}),
-      // The proxy cannot tell studios apart by address: the hosts this call may reach (the backend alone at
-      // launch), signed here, sent by the wrapper as proxy authorization. A studio's own endpoint gets none.
+      // The proxy cannot tell studios apart by address: the hosts this call may reach (the backend, and those the
+      // studio allows its servers-only functions), signed here, sent by the wrapper as proxy authorization. A studio's own endpoint gets none.
       ...(hostedAt
         ? {
             egress: mintEgressToken(deps.functions!.egressKey!, {
               projectId: project.projectId,
               scope: project.scope,
               callId,
-              hosts: egressHostsFor(functionsPublicUrl),
+              hosts: [...egressHostsFor(functionsPublicUrl), ...allowedHostsFor(fn, call.record)],
               expiresAt,
             }),
           }

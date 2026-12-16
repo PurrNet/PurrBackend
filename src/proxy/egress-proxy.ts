@@ -28,7 +28,7 @@ import { egressPublicKeyFromHex, isEgressHost, readEgressToken, type EgressToken
 import { createMemoryEgressLedger } from "../local/egress-ledger.ts";
 import { inAddressRange, isPublicAddress, OutboundError, parseAddressRange, pinAddress, type AddressRange, type Resolve, type ResolvedAddress } from "../outbound/http.ts";
 import type { EgressLedger } from "../ports.ts";
-import { lookup as dnsLookup } from "node:dns/promises";
+import { Resolver } from "node:dns/promises";
 
 export const DEFAULT_PROXY_PORT = 47614;
 
@@ -155,16 +155,29 @@ const usedOf = (count: MonthCount) => count.shared + count.sending + count.pendi
 
 const TARGET_RE = /^([A-Za-z0-9.-]{1,253}):(\d{1,5})$/;
 
-const systemResolve: Resolve = async (host) => {
-  const answers = await dnsLookup(host, { all: true, verbatim: true });
-  return answers.map((answer) => ({ address: answer.address, family: answer.family === 6 ? 6 : 4 }));
-};
+/**
+ * Asks the nameservers itself (the system's, or `servers`). Never `dns.lookup`: its few threads are shared by every
+ * project and the ledger, and a studio's host whose nameserver does not answer would hold them all. Given up within
+ * `connectTimeoutMs`.
+ */
+export function createResolve(servers?: string[]): Resolve {
+  const resolver = new Resolver({ timeout: 1_000, tries: 2 });
+  if (servers) resolver.setServers(servers);
+  return async (host) => {
+    const [v4, v6] = await Promise.allSettled([resolver.resolve4(host), resolver.resolve6(host)]);
+    if (v4.status === "rejected" && v6.status === "rejected") throw v4.reason;
+    return [
+      ...(v4.status === "fulfilled" ? v4.value.map((address): ResolvedAddress => ({ address, family: 4 })) : []),
+      ...(v6.status === "fulfilled" ? v6.value.map((address): ResolvedAddress => ({ address, family: 6 })) : []),
+    ];
+  };
+}
 
 export function createEgressProxy(options: EgressProxyOptions): EgressProxy {
   const limits: EgressLimits = { ...DEFAULT_EGRESS_LIMITS, ...options.limits };
   const now = options.now ?? Date.now;
   const log = options.log ?? ((line: string) => console.log(line));
-  const resolve = options.resolve ?? systemResolve;
+  const resolve = options.resolve ?? createResolve();
   const refused = options.refused ?? [];
   const publicOrTest = options.isAllowed ?? isPublicAddress;
   const isAllowed = (address: string) => publicOrTest(address) && !refused.some((range) => inAddressRange(address, range));
@@ -456,10 +469,10 @@ export function createEgressProxy(options: EgressProxyOptions): EgressProxy {
     // A CONNECT's socket is always a net.Socket (`Duplex` only in the event's type).
     (client as Socket).setTimeout(limits.idleTimeoutMs, () => client.destroy());
 
-    tunnelOpen(client, upstream, head, token, host, release);
+    tunnelOpen(client, upstream, head, token, host, address.address, release);
   }
 
-  function tunnelOpen(client: Duplex, upstream: Socket, head: Buffer, token: EgressToken, host: string, release: () => void): void {
+  function tunnelOpen(client: Duplex, upstream: Socket, head: Buffer, token: EgressToken, host: string, address: string, release: () => void): void {
     const entry = bytes.get(token.callId) ?? { used: 0, until: token.expiresAt };
     bytes.set(token.callId, entry);
     let up = 0;
@@ -472,7 +485,7 @@ export function createEgressProxy(options: EgressProxyOptions): EgressProxy {
       client.destroy();
       upstream.destroy();
       release();
-      log(`[proxy] tunnel project=${token.projectId} host=${host} up=${up} down=${down}`);
+      log(`[proxy] tunnel project=${token.projectId} host=${host} address=${address} up=${up} down=${down}`);
     };
     // The tunnel lives no longer than its token.
     const expiry = setTimeout(end, Math.max(0, token.expiresAt - now()));

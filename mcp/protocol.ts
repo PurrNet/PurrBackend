@@ -21,8 +21,10 @@ export interface ArgumentSchema {
 }
 
 export interface PropertySchema {
-  type?: "string" | "integer" | "boolean" | "object";
+  type?: "string" | "integer" | "boolean" | "object" | "array";
   description: string;
+  /** An array's entries: text only. */
+  items?: { type: "string" };
   minimum?: number;
   maximum?: number;
   maxLength?: number;
@@ -88,6 +90,9 @@ export function checkArguments(schema: ArgumentSchema, args: Record<string, unkn
         break;
       case "object":
         if (typeof value !== "object" || value === null || Array.isArray(value)) return `"${name}" must be a JSON object.`;
+        break;
+      case "array":
+        if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) return `"${name}" must be a list of strings.`;
         break;
     }
   }

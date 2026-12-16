@@ -18,6 +18,9 @@ export const EGRESS_TOKEN_PREFIX = "et_";
 export const MAX_EGRESS_TTL_MS = MAX_GRANT_TTL_MS;
 /** The backend's own host and at most 10 a studio allows. */
 export const MAX_EGRESS_HOSTS = 11;
+/** What a studio may allow (PUT /api/admin/functions/hosts): few and short enough that a token always fits its bound. */
+export const MAX_ALLOWED_HOSTS = 5;
+export const MAX_ALLOWED_HOST_LENGTH = 100;
 const MAX_TOKEN_LENGTH = 2048;
 /** A lower-case DNS name with at least one dot: never an address, a port, a wildcard or a trailing dot. */
 const HOST_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
@@ -66,7 +69,15 @@ export function isEgressHost(host: string): boolean {
 }
 
 /**
- * The hosts a hosted call may reach: the backend's own public host, or none when it has no name a proxy could reach (a backend on this machine).
+ * Whether a host is one a studio may allow. Never one of PurrNet's own: every hosted function leaves from the same
+ * address, so our services would take them all for one caller, and the backend is reached with its call's grant alone.
+ */
+export function isAllowableHost(host: string): boolean {
+  return host.length <= MAX_ALLOWED_HOST_LENGTH && isEgressHost(host) && !/(^|\.)(purrnet\.dev|purrservers\.com)$/.test(host);
+}
+
+/**
+ * The backend's host in a hosted call's token: its own public host, or none when it has no name a proxy could reach (a backend on this machine).
  */
 export function egressHostsFor(publicUrl: string | null): string[] {
   if (!publicUrl) return [];

@@ -984,6 +984,30 @@ export function createAdminTools(client: BackendClient): Tool[] {
         return written(await call("PUT", "/api/admin/functions/hosting", { scope, body: { rollbackFloor: args.version ?? null } }));
       }),
 
+    tool("get_allowed_hosts", "List the outside hosts hosted functions may reach",
+      "The hosts this scope's PurrNet-hosted functions may call besides the backend (a game server provider's API, for " +
+        "example), and how many a scope may allow. Only functions whose callers are servers reach them.",
+      schema({ scope: SCOPE }, ["scope"]), "read",
+      async (args) => call("GET", "/api/admin/functions/hosts", { scope: scopeOf(args) })),
+
+    tool("set_allowed_hosts", "Set the outside hosts hosted functions may reach",
+      "Replaces the whole list: exact host names in lower case ([\"api.example.com\"]), no https://, port, path or *, or [] " +
+        "for none. Only functions whose callers are servers reach them, over https. Hosting must be on. Always previews " +
+        "first: code the studio deploys can send these hosts whatever it holds, its secrets included.",
+      schema({
+        scope: SCOPE,
+        hosts: { type: "array", items: { type: "string" }, description: "Every host to allow, e.g. [\"api.example.com\"]. Hosts left out are removed." },
+        confirm: CONFIRM,
+      }, ["scope", "hosts"]), "write",
+      async (args) => {
+        const scope = scopeOf(args);
+        if (args.confirm !== true) {
+          const current = await call("GET", "/api/admin/functions/hosts", { scope });
+          return preview(scope, { current: current.hosts ?? [], next: args.hosts }, "Hosted functions only servers may call could reach exactly these hosts from their next call.");
+        }
+        return written(await call("PUT", "/api/admin/functions/hosts", { scope, body: { hosts: args.hosts } }));
+      }),
+
     tool("delete_hosting", "Stop deploys of PurrNet-hosted functions",
       "Turns hosting off for new deploys and rollbacks; the live version keeps answering until the functions are replaced " +
         "or removed. Always previews first.",
