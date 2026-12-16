@@ -29,6 +29,7 @@ const PUBLIC = "pk_pub_test";
 const SECRET = "sk_test";
 const ADMIN = "ak_test";
 const SEALING = Buffer.alloc(32, 11);
+const WEBSITE = "w".repeat(48);
 const URL_OK = "https://functions.example.test/purr";
 const noStorage: ObjectStorage = { describe: () => "none", put: async () => {}, get: async () => null, del: async () => {} };
 
@@ -67,6 +68,7 @@ async function setup(options: { limits?: Partial<Limits>; functions?: unknown[];
     limits: { ...DEFAULT_LIMITS, ...options.limits },
     now: () => clock.now,
     usage,
+    websiteSecret: WEBSITE,
     functionAllowance: {
       check: async (projectId) => {
         asked.push(projectId);
@@ -596,4 +598,86 @@ test("a player's arguments, the result and the grant never reach the logs", asyn
   } finally {
     Object.assign(console, original);
   }
+});
+
+// The website calling one of the studio's servers-only functions for something it decided itself (a lobby's game
+// needs a server): `POST /api/internal/functions/call`, with the website's shared secret.
+
+const HOST_FN = [{ name: "gameHost", callers: "servers", argsMaxBytes: 64 }, { name: "openChest" }];
+const website = (app: App, body: unknown, key = WEBSITE) => call(app, "POST", "/api/internal/functions/call", { key, body });
+const START = { projectId: "p1", scope: "production", function: "gameHost", args: { action: "start" } };
+
+test("the website calls a servers-only function: caller server, no player, no grant, and the result comes back", async () => {
+  const { app, sent } = await setup({ functions: HOST_FN });
+  const res = await website(app, START);
+  assert.deepEqual([res.status, res.body], [200, { result: { echo: { action: "start" } } }]);
+  const body = JSON.parse(String(sent[0].body));
+  assert.deepEqual([body.function, body.caller, body.playerId, body.grant, body.projectId, body.scope], ["gameHost", "server", null, null, "p1", "production"]);
+});
+
+test("only the website's secret makes that call: no key of the project does, and the endpoint is never reached", async () => {
+  const { app, sent } = await setup({ functions: HOST_FN });
+  for (const key of [PUBLIC, SECRET, ADMIN, "fg_x.y", "x".repeat(48)]) {
+    const res = await website(app, START, key);
+    assert.deepEqual([res.status, res.body.code], [401, "website_secret_invalid"], key);
+  }
+  assert.equal((await call(app, "GET", "/api/internal/functions/call", { key: WEBSITE })).status, 405);
+  assert.equal(sent.length, 0);
+});
+
+test("the website reaches servers-only functions of the named project and scope, and nothing else", async () => {
+  const { app, sent } = await setup({ functions: HOST_FN });
+  for (const change of [{ function: "openChest" }, { function: "missing" }, { function: "_ping" }, { projectId: "p2" }, { scope: "staging" }]) {
+    const res = await website(app, { ...START, ...change });
+    assert.deepEqual([res.status, res.body.code], [404, "function_not_found"], JSON.stringify(change));
+  }
+  for (const [change, code] of [
+    [{ projectId: "p1:scope:x" }, "invalid_project_id"],
+    [{ scope: "a b" }, "invalid_scope"],
+    [{ playerId: "system-uuid:alice" }, "unknown_field"],
+    [{ args: "x".repeat(100) }, "function_args_too_large"],
+  ] as const) {
+    const res = await website(app, { ...START, ...change });
+    assert.equal(res.body.code, code, JSON.stringify(change));
+  }
+  assert.equal(sent.length, 0);
+});
+
+test("a function players may call too is not one the website calls: they could skip the website's limits", async () => {
+  const { app, sent } = await setup({ functions: [{ name: "gameHost", callers: "any" }] });
+  const res = await website(app, START);
+  assert.deepEqual([res.status, res.body.code], [404, "function_not_found"]);
+  assert.match(res.body.error, /servers/);
+  assert.equal(sent.length, 0);
+});
+
+test("a spent month still lets the website clean up, and nothing but clean up", async () => {
+  const { app, state, sent } = await setup({ functions: HOST_FN });
+  state.allowance = { allowed: false, scope: "project", used: 10, limit: 10, resetsAt: "2099-01-01T00:00:00.000Z" } as FunctionAllowanceVerdict;
+  assert.equal((await website(app, START)).body.code, "function_quota_exceeded");
+  assert.equal((await website(app, { ...START, cleanup: "yes" })).body.code, "invalid_cleanup");
+  assert.equal(sent.length, 0);
+  assert.equal((await website(app, { ...START, args: { action: "stop" }, cleanup: true })).status, 200);
+  assert.equal(sent.length, 1);
+  state.allowance = { allowed: false, deleted: true } as FunctionAllowanceVerdict;
+  assert.equal((await website(app, { ...START, cleanup: true })).body.code, "project_deleted");
+});
+
+test("the website's call is held to the project's allowance, and without an answer about the project nothing runs", async () => {
+  const { app, state, sent } = await setup({ functions: HOST_FN });
+  state.allowance = { allowed: false, deleted: true } as FunctionAllowanceVerdict;
+  assert.equal((await website(app, START)).body.code, "project_deleted");
+  // No key was resolved for this call: the allowance answer is the only word on the project's standing.
+  state.allowance = { allowed: true, unverified: true } as FunctionAllowanceVerdict;
+  assert.equal((await website(app, START)).body.code, "function_allowance_unavailable");
+  assert.equal(sent.length, 0);
+});
+
+test("the studio's refusal and a failed function reach the website as they reach a server", async () => {
+  const { app, state } = await setup({ functions: HOST_FN });
+  state.endpoint = () => answer(200, { error: "no_capacity" });
+  const refused = await website(app, START);
+  assert.deepEqual([refused.status, refused.body.code, refused.body.functionError], [422, "function_error", "no_capacity"]);
+  state.endpoint = () => answer(500, "stack trace");
+  assert.equal((await website(app, START)).body.code, "function_failed");
 });
