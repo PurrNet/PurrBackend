@@ -70,6 +70,8 @@ import { createWebsiteIdentity } from "./website/identity.ts";
 import { createWebsiteFunctionAllowance } from "./website/function-allowance.ts";
 import { createWebsiteHostingAdmission } from "./website/hosting-admission.ts";
 import { createWebsiteHostingNotices } from "./website/hosting-notice.ts";
+import { createWebsiteOpsNotices } from "./website/ops-notice.ts";
+import { createDatabaseWatch } from "./ops-watch.ts";
 import { createDevHosting } from "./local/dev-hosting.ts";
 import { createLambdaRuntime } from "./hosting/lambda.ts";
 import { createLambdaHostingPlatform } from "./hosting/platform.ts";
@@ -145,6 +147,8 @@ let fileDownloads: FileDownloadStore = createSqliteFileDownloadStore(db);
 let projectPurge: ProjectPurge = createSqliteProjectPurge(db);
 let stores = "sqlite";
 let closePool: () => Promise<void> = async () => {};
+/** The database's size in bytes, for the operators' alert (`createDatabaseWatch`); PostgreSQL only. */
+let databaseBytes: (() => Promise<number>) | null = null;
 // Whether the stores answer (`/health`): the local database is in this process, so it always does.
 let storesReady: () => Promise<void> = async () => {};
 if (config.database) {
@@ -169,6 +173,8 @@ if (config.database) {
   const { openPostgresPool } = await import("./postgres/pool.ts");
   const pool = await openPostgresPool(config.database);
   await migratePostgres(pool, config.database.schema);
+  // The whole database's size, schemas of others included: the disk is the database's, not the schema's.
+  databaseBytes = async () => Number((await pool.query("SELECT pg_database_size(current_database()) AS bytes")).rows[0].bytes);
   data = createPostgresPlayerDataStore(pool, config.database.schema);
   files = createPostgresPlayerFileIndex(pool, config.database.schema);
   policies = createPostgresPolicyStore(pool, config.database.schema);
@@ -262,6 +268,12 @@ const hostingNotices =
   config.identity.mode === "website"
     ? createWebsiteHostingNotices({ websiteUrl: config.identity.websiteUrl, sharedSecret: config.identity.sharedSecret })
     : null;
+// Operators are told by the website's ops alert when a project's data or the database nears its bound; a local run has
+// only the log line.
+const opsNotices =
+  config.identity.mode === "website"
+    ? createWebsiteOpsNotices({ websiteUrl: config.identity.websiteUrl, sharedSecret: config.identity.sharedSecret })
+    : null;
 
 // Hosted functions built and run on this machine (development only: config refuses it off loopback), or in the AWS
 // hosting account (infra/). Without either, deploys and hosted calls answer 503 `hosting_unavailable`.
@@ -291,6 +303,7 @@ const app = createApp({
   ...(functionAllowance ? { functionAllowance } : {}),
   ...(hostingAdmission ? { hostingAdmission } : {}),
   ...(hostingNotices ? { hostingNotices } : {}),
+  ...(opsNotices ? { opsNotices } : {}),
   // The website's own calls to /api/internal/... (a purged project's teardown) carry the same shared secret.
   ...(config.identity.mode === "website" ? { websiteSecret: config.identity.sharedSecret } : {}),
   projectPurge,
@@ -439,6 +452,15 @@ const pruneAll = () => Promise.all([prunePrivacyLog(), pruneFunctionLogs()]).the
 track(pruneAll());
 const pruneTimer = setInterval(() => track(pruneAll()), 60 * 60_000);
 pruneTimer.unref();
+
+// The database's size against its capacity, hourly: the operators are told at 80% and 100% (every instance checks; the
+// website posts one alert per level and month).
+if (databaseBytes && opsNotices && config.database?.capacityBytes) {
+  const databaseWatch = createDatabaseWatch({ capacityBytes: config.database.capacityBytes, bytes: databaseBytes, notices: opsNotices });
+  track(databaseWatch.check());
+  const databaseWatchTimer = setInterval(() => track(databaseWatch.check()), 60 * 60_000);
+  databaseWatchTimer.unref();
+}
 
 // Files' bytes no entry points at any more (replaced, deleted, an upload that never landed): every instance sweeps
 // every 30 s, one sweep at a time; what storage refuses stays queued for the next one.

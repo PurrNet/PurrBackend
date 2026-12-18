@@ -137,7 +137,7 @@ import {
   type PlayerAccess,
 } from "./policy.ts";
 import type { AnalyticsSink, BanStore, HostedComputeMonth, ResolveRequest, TelemetryExport } from "./ports.ts";
-import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, FunctionSettingsStore, PaymentOrder, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
+import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
 import type { HostingLiveAlertStore, HostingNotice, HostingNoticeClaim, HostingNoticeStore, ProjectPurge } from "./ports.ts";
 import { MAX_PENDING_ORDERS, MAX_SCHEDULE_RUNS } from "./ports.ts";
 import type { ScheduleRun, ScheduleState, ScheduleStore } from "./ports.ts";
@@ -532,6 +532,11 @@ export interface AppDeps {
    * one (local identity), nothing is sent.
    */
   hostingNotices?: HostingNotices;
+  /**
+   * Tells the operators when a project's stored data reaches 80% and 100% of its bound (`OpsNotices`: the website posts
+   * its ops alert). Without one (local identity), the log line alone.
+   */
+  opsNotices?: OpsNotices;
   /**
    * The website's shared secret (`PURR_WEBSITE_SECRET`): the one credential of the website's own calls to
    * `/api/internal/...` (a purged project's teardown). Without it (local identity), every internal route answers 503
@@ -1691,6 +1696,16 @@ export function createApp(deps: AppDeps): App {
     projectDataLogged.set(project, level);
     // For the operators' alerts: the project and its numbers, nothing of what it stored.
     console.warn(`[backend] project data: ${project} holds ${bytes} of its ${projectDataBound.maxBytes} bytes (${level}%)`);
+    // The website posts the alert. Never awaited: a write never waits on it. One it did not take is sent again by the
+    // project's next write at this level.
+    const notices = deps.opsNotices;
+    if (notices) {
+      void notices
+        .send({ kind: "project_data", projectId: project, bytes, maxBytes: projectDataBound.maxBytes, level })
+        .then((taken) => {
+          if (!taken && projectDataLogged.get(project) === level) projectDataLogged.set(project, level === 100 ? 80 : 0);
+        });
+    }
   }
   function projectDataRefused(err: unknown, ownerId: string): never {
     if (!(err instanceof ProjectDataLimitError)) throw err;

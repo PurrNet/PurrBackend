@@ -315,6 +315,16 @@ test("postgres: TLS is verified off this machine unless the operator says otherw
   assert.throws(() => loadConfig({ PURR_BACKEND_DATABASE_URL: remote, PURR_BACKEND_DATABASE_POOL_MAX: "0" }), /between 1 and 100/);
 });
 
+test("postgres: the database's capacity for the operators' size alerts is a whole number of bytes, or no alert at all", () => {
+  const remote = "postgres://user:pw@db.internal.example:5432/purr";
+  assert.equal(loadConfig({ PURR_BACKEND_DATABASE_URL: remote }).database?.capacityBytes, null);
+  assert.equal(loadConfig({ PURR_BACKEND_DATABASE_URL: remote, PURR_BACKEND_DATABASE_CAPACITY_BYTES: "8589934592" }).database?.capacityBytes, 8_589_934_592);
+  for (const bad of ["0", "-1", "8GB", "1.5", ""]) {
+    assert.throws(() => loadConfig({ PURR_BACKEND_DATABASE_URL: remote, PURR_BACKEND_DATABASE_CAPACITY_BYTES: bad }), /PURR_BACKEND_DATABASE_CAPACITY_BYTES/, bad);
+  }
+  assert.throws(() => loadConfig({ PURR_BACKEND_DATABASE_CAPACITY_BYTES: "1000" }), /is set without PURR_BACKEND_DATABASE_URL/);
+});
+
 test("postgres: a database URL set empty, or database settings without one, stop the start instead of falling back to SQLite", () => {
   // 2026-11-28: a secret set to "" (a failed shell substitution) made production start on a throwaway SQLite file
   // next to its fly.toml pooler and pool settings, and pass its health check. Players' writes then vanish on restart.

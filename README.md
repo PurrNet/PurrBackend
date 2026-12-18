@@ -769,6 +769,7 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | `PURR_BACKEND_DATABASE_TLS` | `verify` (`off` for this machine) | `verify`, `no-verify` or `off` |
 | `PURR_BACKEND_DATABASE_POOLER` | `none` | `transaction` behind a transaction pooler (the role must carry a `statement_timeout`) |
 | `PURR_BACKEND_DATABASE_CA` | unset | a PEM certificate to verify the database against |
+| `PURR_BACKEND_DATABASE_CAPACITY_BYTES` | unset (no alert) | the database's capacity in bytes: with `website` identity, the website alerts the operators at 80% and 100% (checked hourly) |
 | `PURR_BACKEND_S3_ENDPOINT`, `_REGION`, `_BUCKET`, `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY` | unset (a folder) | all five or none |
 | `PURR_BACKEND_OBJECT_CACHE_MB` | `64` | memory cache in front of the bucket; `0` off |
 | `PURR_BACKEND_VALKEY_URL`, `_TLS`, `_PREFIX` | unset (limits per process) | shared rate limits across instances |
