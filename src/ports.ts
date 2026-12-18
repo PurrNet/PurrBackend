@@ -2802,6 +2802,19 @@ export interface HostingNotices {
 }
 
 /**
+ * What operators are told (the website posts its ops alert): a project's stored data at 80% or 100% of its bound, or
+ * the database at 80% or 100% of its capacity. Numbers and the project id only, never anything stored.
+ */
+export type OpsNotice =
+  | { kind: "project_data"; projectId: string; bytes: number; maxBytes: number; level: 80 | 100 }
+  | { kind: "database_size"; bytes: number; capacityBytes: number; level: 80 | 100 };
+
+/** Sends an `OpsNotice`; true when it was taken. Never throws: a notice is best effort and never fails a write. */
+export interface OpsNotices {
+  send(notice: OpsNotice): Promise<boolean>;
+}
+
+/**
  * A purged project's rows, everywhere in the stores' database (the website's teardown after a purge): every row of every table with an owner id that is one of the project's (`projectOwnerRange` in
  * `src/purge.ts`), whatever the store, the records that otherwise outlive an account included. Tables are found from
  * the schema, so a table added later is covered. One per database, not a method per store: one place that cannot miss a

@@ -28,6 +28,7 @@ import { readSealingKey } from "./seal.ts";
 //   PURR_BACKEND_DATABASE_URL       postgres://... : use PostgreSQL instead
 //   PURR_BACKEND_DATABASE_SCHEMA    default purr_backend
 //   PURR_BACKEND_DATABASE_POOL_MAX  default 8
+//   PURR_BACKEND_DATABASE_CAPACITY_BYTES  the database's capacity: operators are told at 80% and 100% (website identity)
 //   PURR_BACKEND_DATABASE_TLS       "verify" (default off this machine), "no-verify" or "off"
 //   PURR_BACKEND_DATABASE_CA        PEM root to check the certificate against (a provider's own CA); verify only
 //   PURR_BACKEND_DATABASE_POOLER    "none" (default) or "transaction": the role must then carry statement_timeout
@@ -122,6 +123,8 @@ export interface DatabaseConfig {
    * (Supabase's, port 6543) that refuses that, so the role must carry one; the start checks it does.
    */
   pooler: "none" | "transaction";
+  /** The database's capacity (the disk its plan includes) for the operators' size alerts at 80% and 100%; null: none. */
+  capacityBytes: number | null;
 }
 
 export interface S3Settings {
@@ -312,7 +315,18 @@ const DATABASE_SETTINGS = [
   "PURR_BACKEND_DATABASE_TLS",
   "PURR_BACKEND_DATABASE_CA",
   "PURR_BACKEND_DATABASE_POOLER",
+  "PURR_BACKEND_DATABASE_CAPACITY_BYTES",
 ] as const;
+
+/** The database's capacity in bytes for the operators' size alerts at 80% and 100%; unset: no alert. */
+function loadDatabaseCapacity(value: string | undefined): number | null {
+  if (value === undefined) return null;
+  const bytes = Number(value.trim());
+  if (value.trim() === "" || !Number.isSafeInteger(bytes) || bytes < 1) {
+    throw new Error("PURR_BACKEND_DATABASE_CAPACITY_BYTES must be a whole number of bytes above 0 (e.g. 8589934592 for 8 GiB), or unset");
+  }
+  return bytes;
+}
 
 function loadDatabase(env: Record<string, string | undefined>): DatabaseConfig | null {
   // Only a URL unset everywhere means SQLite. One set empty (a failed shell substitution in `fly secrets set`), or
@@ -363,7 +377,15 @@ function loadDatabase(env: Record<string, string | undefined>): DatabaseConfig |
   if (pooler !== "none" && pooler !== "transaction") {
     throw new Error('PURR_BACKEND_DATABASE_POOLER must be "none" or "transaction"');
   }
-  return { url: raw, schema, poolMax, tls, ca: loadDatabaseCa(env.PURR_BACKEND_DATABASE_CA, tls), pooler };
+  return {
+    url: raw,
+    schema,
+    poolMax,
+    tls,
+    ca: loadDatabaseCa(env.PURR_BACKEND_DATABASE_CA, tls),
+    pooler,
+    capacityBytes: loadDatabaseCapacity(env.PURR_BACKEND_DATABASE_CAPACITY_BYTES),
+  };
 }
 
 /** The longest statement_timeout the service accepts from a role it does not set itself. */

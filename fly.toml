@@ -22,6 +22,8 @@ kill_timeout = "10s"
   PURR_BACKEND_DATABASE_POOL_MAX = "32"
   # Supabase's transaction pooler (port 6543): the role carries statement_timeout, checked at start.
   PURR_BACKEND_DATABASE_POOLER = "transaction"
+  # The disk the database's plan includes (8 GiB): the operators get the website's ops alert at 80% and 100%.
+  PURR_BACKEND_DATABASE_CAPACITY_BYTES = "8589934592"
   # PURR_BACKEND_VALKEY_URL (secret) is the backend's own purrnet-backend-valkey in iad (deploy/valkey), over Fly's
   # private network, which is WireGuard-encrypted; that Valkey speaks no TLS. A Valkey in another region costs about
   # 85 ms per rate-limit check.
