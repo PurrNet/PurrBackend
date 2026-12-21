@@ -8,7 +8,7 @@
 //
 // `applyInventory` is the one rule of a change to an inventory: the stores call it inside their atomic step.
 
-import { ENTITY_TYPE_RE } from "./policy.ts";
+import { ENTITY_TYPE_RE, ITEM_NAME_RE } from "./policy.ts";
 import { randomBytes } from "node:crypto";
 import {
   MAX_INSTANCES_PER_HOLDER,
@@ -224,8 +224,6 @@ export function tradingOf(catalog: Readonly<ItemCatalog>): Readonly<TradingSetti
 export function newInstanceId(): string {
   return `ins_${randomBytes(16).toString("base64url")}`;
 }
-/** The service's name rule, as for data keys, file names and stats. */
-const ITEM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const KINDS: readonly ItemKind[] = ["item", "currency"];
 const CONSUMERS: readonly ItemConsumer[] = ["server", "player"];
 const PURCHASE_PERIODS: readonly PurchasePeriod[] = ["ever", "daily", "weekly", "monthly"];
@@ -1657,7 +1655,8 @@ export function applyInventory(
         tookFrom.set(item, index);
         instancedItems.add(item);
       } else {
-        take(item, amount, index, "consume", null);
+        // A paid rename's consume names what was renamed (`InventoryOperation.ref`).
+        take(item, amount, index, "consume", operation.ref ?? null);
       }
       for (const grant of operation.consumeGrants ?? []) {
         refused ??= add(grant, BigInt(grant.amount) * amount, index, "use", item);

@@ -2622,6 +2622,94 @@ export function entityStoreContract(name: string, create: () => Promise<EntitySt
     // Unfenced (no player's request): whatever generation the row is.
     assert.equal(await store.rename(OWNER, "p", entityId(1), "Any"), true);
   });
+
+  const AT = "2026-12-21T12:00:00.000Z";
+  const naming = (key: string, pool: string | null = "type:characters", at = AT, releaseAfterMs = 0) => ({ pool, key, at, releaseAfterMs });
+  const taken = (err: unknown) => err instanceof Error && err.name === "NameTakenError";
+
+  test(`${name}: a unique name is held by one entity of its pool: a second create or rename with it is refused and writes nothing`, async () => {
+    const store = await create();
+    assert.equal((await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
+    // Another player of the same project and scope, in the same pool.
+    await assert.rejects(store.create(OWNER, "q", entity(2, "characters", "ASH"), { ...room, naming: naming("ash") }), taken);
+    assert.equal(await store.get(OWNER, "q", entityId(2)), null, "the refused create registered nothing");
+    assert.equal((await store.create(OWNER, "q", entity(3, "characters", "Bea"), { ...room, naming: naming("bea") })).ok, true);
+    await assert.rejects(store.rename(OWNER, "q", entityId(3), "Ash", {}, naming("ash")), taken);
+    assert.equal((await store.get(OWNER, "q", entityId(3)))?.name, "Bea", "the refused rename changed nothing");
+    // The same player's own other entity is refused too: a name is one entity's.
+    assert.equal((await store.create(OWNER, "p", entity(4, "characters", "Cy"), { ...room, naming: naming("cy") })).ok, true);
+    await assert.rejects(store.rename(OWNER, "p", entityId(4), "ash", {}, naming("ash")), taken);
+  });
+
+  test(`${name}: pools, scopes and projects keep their names apart, and a type without unique names claims nothing`, async () => {
+    const store = await create();
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    assert.equal((await store.create(OWNER, "q", entity(2, "pets", "Ash"), { ...room, naming: naming("ash", "type:pets") })).ok, true);
+    assert.equal((await store.create("project:p1:scope:editor", "q", entity(3, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
+    assert.equal((await store.create("project:p2:scope:production", "q", entity(4, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
+    // No pool: nothing claimed, and the name is no bar to anyone.
+    assert.equal((await store.create(OWNER, "r", entity(5, "characters", "Dee"), { ...room, naming: naming("dee", null) })).ok, true);
+    assert.equal((await store.create(OWNER, "s", entity(6, "characters", "Dee"), { ...room, naming: naming("dee") })).ok, true);
+    assert.deepEqual((await store.names(OWNER, "r")), []);
+  });
+
+  test(`${name}: a rename frees the old name at once, a case-only change keeps its claim, and deleting frees the name`, async () => {
+    const store = await create();
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "ASH", {}, naming("ash")), true);
+    assert.deepEqual((await store.names(OWNER, "p")).map((n) => [n.key, n.entityId, n.reservedUntil]), [["ash", entityId(1), null]]);
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Bea", {}, naming("bea")), true);
+    assert.deepEqual((await store.names(OWNER, "p")).map((n) => n.key), ["bea"]);
+    assert.equal((await store.create(OWNER, "q", entity(2, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true, "the old name is free");
+    assert.equal(await store.delete(OWNER, "p", entityId(1)), true);
+    assert.deepEqual(await store.names(OWNER, "p"), []);
+    assert.equal((await store.create(OWNER, "q", entity(3, "characters", "Bea"), { ...room, naming: naming("bea") })).ok, true, "deleting freed it");
+    // A rename in a type that no longer keeps names unique releases what the entity held.
+    assert.equal(await store.rename(OWNER, "q", entityId(3), "Bea2", {}, naming("bea2", null)), true);
+    assert.deepEqual((await store.names(OWNER, "q")).map((n) => n.key), ["ash"]);
+  });
+
+  test(`${name}: a reserved old name stays its player's until it runs out; then anyone takes it`, async () => {
+    const store = await create();
+    const hour = 3_600_000;
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Bea", {}, naming("bea", "type:characters", AT, hour)), true);
+    const held = await store.names(OWNER, "p");
+    assert.deepEqual(held.map((n) => [n.key, n.reservedUntil]).sort(), [["ash", "2026-12-21T13:00:00.000Z"], ["bea", null]]);
+    await assert.rejects(store.create(OWNER, "q", entity(2, "characters", "Ash"), { ...room, naming: naming("ash", "type:characters", "2026-12-21T12:59:59.000Z") }), taken);
+    // Its own player takes it back, with another of their entities too.
+    assert.equal((await store.create(OWNER, "p", entity(3, "characters", "Ash"), { ...room, naming: naming("ash", "type:characters", "2026-12-21T12:30:00.000Z") })).ok, true);
+    await store.delete(OWNER, "p", entityId(3));
+    await store.rename(OWNER, "p", entityId(1), "Cy", {}, naming("cy", "type:characters", AT, hour));
+    assert.equal((await store.create(OWNER, "q", entity(4, "characters", "Bea"), { ...room, naming: naming("bea", "type:characters", "2026-12-21T13:00:00.000Z") })).ok, true, "run out");
+  });
+
+  test(`${name}: a claim whose entity is gone, or a late create's, never holds a name`, async () => {
+    const store = await create();
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash"), generation: "", writeId: "w1" });
+    assert.equal(await store.delete(OWNER, "p", entityId(1), "w1"), true, "removeLate's undo");
+    assert.equal((await store.create(OWNER, "q", entity(2, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
+  });
+
+  test(`${name}: deleting an account removes every name its entities claimed or kept, and no other player's`, async () => {
+    const store = await create();
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    await store.rename(OWNER, "p", entityId(1), "Bea", {}, naming("bea", "type:characters", AT, 3_600_000));
+    await store.create(OWNER, "q", entity(2, "characters", "Cy"), { ...room, naming: naming("cy") });
+    await store.deleteAll(OWNER, "p");
+    assert.deepEqual(await store.names(OWNER, "p"), []);
+    assert.deepEqual((await store.names(OWNER, "q")).map((n) => n.key), ["cy"]);
+    assert.equal((await store.create(OWNER, "r", entity(3, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
+  });
+
+  test(`${name}: names claimed at once by two players: exactly one holds it`, async () => {
+    const store = await create();
+    const results = await Promise.allSettled(
+      Array.from({ length: 6 }, (_, i) => store.create(OWNER, `p${i}`, entity(10 + i, "characters", "Ash"), { ...room, naming: naming("ash") }))
+    );
+    assert.equal(results.filter((r) => r.status === "fulfilled" && r.value.ok).length, 1);
+    assert.ok(results.every((r) => r.status === "fulfilled" || taken(r.reason)), "every other is name_taken");
+  });
 }
 
 /** The stores that hold what an entity holds, and the registry they share a database with (`WriteFence.registered`). */
@@ -2802,6 +2890,38 @@ export function inventoryStoreContract(name: string, create: () => Promise<Inven
     await stores.inventory.setDefinitions(owner, DEFS, { remove: [] });
     return stores;
   }
+
+  test(`${name}: a paid rename takes the item and renames the entity in one step: never one without the other`, async (t) => {
+    const s = await ready();
+    if (!s.entities) return t.skip("no registry beside this store");
+    const naming = (key: string) => ({ pool: "type:characters", key, at: at(0), releaseAfterMs: 0 });
+    const room = { maxOfType: 10, maxTotal: 10 };
+    const taken = (err: unknown) => err instanceof Error && err.name === "NameTakenError";
+    const gone = (err: unknown) => err instanceof EntityGoneError;
+    await s.entities.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    await s.entities.create(OWNER, "q", entity(2, "characters", "Bea"), { ...room, naming: naming("bea") });
+    await apply(s.inventory, OWNER, "p", [grant("token", 1)]);
+    const pay = (id: string): InventoryChange[] => [{ ...consume("token", 1), ref: `rename:${id}` }];
+    const rename = (id: string, name: string, key: string) =>
+      s.inventory.apply(OWNER, "p", pay(id), { at: at(1), definitions: DEFS, actor: "player", rename: { entityId: id, name, naming: naming(key) } });
+    // Taken: nothing is consumed and nothing renamed.
+    await assert.rejects(rename(entityId(1), "BEA", "bea"), taken);
+    assert.deepEqual(await counts(s.inventory), [["token", 1]]);
+    assert.equal((await s.entities.get(OWNER, "p", entityId(1)))?.name, "Ash");
+    // Not the player's entity: the same, whoever's it is.
+    await assert.rejects(rename(entityId(2), "Cy", "cy"), gone);
+    assert.equal((await s.entities.get(OWNER, "q", entityId(2)))?.name, "Bea");
+    assert.deepEqual(await counts(s.inventory), [["token", 1]]);
+    // Paid: both, and the history names what was renamed.
+    assert.equal((await rename(entityId(1), "Cy", "cy")).ok, true);
+    assert.equal((await s.entities.get(OWNER, "p", entityId(1)))?.name, "Cy");
+    assert.deepEqual(await counts(s.inventory), []);
+    assert.deepEqual((await historyOf(s.inventory))[0], ["player", "consume", "token", -1, 0, `rename:${entityId(1)}`]);
+    // Nothing left to pay with: refused, and the name stays.
+    assert.deepEqual(await rename(entityId(1), "Dee", "dee"), { ok: false, reason: "insufficient_items", index: 0, item: "token" });
+    assert.equal((await s.entities.get(OWNER, "p", entityId(1)))?.name, "Cy");
+    assert.deepEqual((await s.entities.names(OWNER, "p")).map((n) => n.key), ["cy"]);
+  });
 
   test(`${name}: the catalog is stored per owner, replaced whole only while it is the one expected, and removed`, async () => {
     const { inventory } = await create();

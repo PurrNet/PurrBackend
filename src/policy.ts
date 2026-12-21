@@ -68,8 +68,33 @@ export interface EntityType {
   maxPerPlayer: number;
   /** Whether other signed-in players of the project may look an entity of this type up and read its public values and files. */
   public: boolean;
+  /** No two entities of the type (or of its `nameGroup`) hold the same name, compared by `nameKey`. Left out: false. */
+  uniqueNames?: boolean;
+  /** With `uniqueNames`: the pool shared by every type naming the same group. Left out: the type's own pool. */
+  nameGroup?: string;
+  /** What a rename costs the player: `amount` of `item`, taken from the player's own inventory. Left out: free. */
+  renameCost?: RenameCost;
+  /** With `uniqueNames`: seconds a renamed entity's old name stays its player's alone. Left out: freed at once. */
+  releaseAfter?: number;
   description?: string;
 }
+
+export interface RenameCost {
+  /** An item or currency of the catalog, kept per player: not a bundle, a timed item, an instanced item or a pass. */
+  item: string;
+  amount: number;
+}
+
+/** The pool an entity type's names are kept unique in, or null when the type keeps no names unique. */
+export function namePoolOf(type: EntityType): string | null {
+  if (!type.uniqueNames) return null;
+  return type.nameGroup !== undefined ? `group:${type.nameGroup}` : `type:${type.name}`;
+}
+
+/** The service's name rule, as for data keys, file names, stats and items. */
+export const ITEM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** The longest `releaseAfter`: 90 days. */
+export const MAX_RELEASE_AFTER = 90 * 24 * 60 * 60;
 
 export interface AccessPolicy {
   version: 1;
@@ -309,6 +334,40 @@ export const POLICY_SCHEMA = {
               "false (the default): other players cannot look an entity of this type up or read anything it holds; to them it does not exist. true: any signed-in player of the project can look one up by its id (its type, name and player) and read the values and files its owner or the server made public. Either way, a leaderboard of a stat of this type lists its entities to every player, with their names only when this is true.",
             default: false,
           },
+          uniqueNames: {
+            type: "boolean",
+            title: "Unique names",
+            description:
+              "true: no two entities of this type hold the same name in this project and scope (with \"Name group\": of any type in the group). Names are compared ignoring case, look-alike forms (full-width letters) and invisible characters; each keeps the spelling its player typed. A name already taken is refused with name_taken. Renaming frees the old name at once (or after \"Release after\"), and so does deleting the entity or the player's account. Turning it on keeps the duplicates there are; only names given from then on are checked. false (the default): names may repeat.",
+            default: false,
+          },
+          nameGroup: {
+            type: "string",
+            title: "Name group",
+            description:
+              "With \"Unique names\" only: types naming the same group share one pool of names, so a pet cannot take a character's name. Left out, the type has a pool of its own. 1-32 lowercase letters, digits or -, starting with a letter.",
+            pattern: ENTITY_TYPE_RE.source,
+            examples: ["heroes"],
+          },
+          renameCost: {
+            type: "object",
+            title: "Rename cost",
+            description:
+              "What renaming one entity of this type costs: an item or currency of the item catalog, taken from the player's own inventory in the same step as the rename. A player without it is refused with rename_item_required, and nothing changes. Naming an entity when it is created is free, and so is a rename by your game's server unless it asks to charge. Hand the item out by grant, purchase or season reward. The item must be in the catalog, kept per player, and not a bundle, a timed item, an instanced item or a battle pass's pass item. Left out: renames are free.",
+            additionalProperties: false,
+            required: ["item", "amount"],
+            properties: {
+              item: { type: "string", title: "Item", description: "The catalog item or currency a rename takes.", pattern: ITEM_NAME_RE.source, examples: ["name-change-token"] },
+              amount: { type: "integer", title: "Amount", description: "How many one rename takes: a whole number from 1 to 2^53 - 1.", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+            },
+          },
+          releaseAfter: {
+            type: "integer",
+            title: "Release after (seconds)",
+            description: `With "Unique names" only: how long a renamed entity's old name stays its player's alone, so they can change their mind and nobody snaps it up meanwhile; then anyone may take it. From 1 to ${MAX_RELEASE_AFTER} (90 days). Deleting the entity or the account frees its names at once. Left out: an old name is free the moment it is renamed.`,
+            minimum: 1,
+            maximum: MAX_RELEASE_AFTER,
+          },
           description: {
             type: "string",
             title: "Description",
@@ -422,7 +481,7 @@ export function validatePolicy(input: unknown): PolicyValidation {
     value.slice(0, MAX_ENTITY_TYPES).forEach((type, i) => {
       const at = `${path}/${i}`;
       if (!isObject(type)) return problem(at, `Must be an object with "name", "player" and "maxPerPlayer".`);
-      unknownFields(type, ["name", "player", "maxPerPlayer", "public", "description"], at);
+      unknownFields(type, ["name", "player", "maxPerPlayer", "public", "uniqueNames", "nameGroup", "renameCost", "releaseAfter", "description"], at);
       const name = type.name;
       if (typeof name !== "string" || !ENTITY_TYPE_RE.test(name)) {
         problem(`${at}/name`, "Must be 1-32 lowercase letters, digits or -, starting with a letter.");
@@ -442,6 +501,45 @@ export function validatePolicy(input: unknown): PolicyValidation {
       if (type.public !== undefined) {
         if (typeof type.public === "boolean") built.public = type.public;
         else problem(`${at}/public`, "Must be true or false, or left out for false.");
+      }
+      if (type.uniqueNames !== undefined) {
+        if (typeof type.uniqueNames === "boolean") {
+          if (type.uniqueNames) built.uniqueNames = true;
+        } else {
+          problem(`${at}/uniqueNames`, "Must be true or false, or left out for false.");
+        }
+      }
+      if (type.nameGroup !== undefined) {
+        if (typeof type.nameGroup !== "string" || !ENTITY_TYPE_RE.test(type.nameGroup)) {
+          problem(`${at}/nameGroup`, "Must be 1-32 lowercase letters, digits or -, starting with a letter.");
+        } else if (type.uniqueNames !== true) {
+          problem(`${at}/nameGroup`, 'Only with "uniqueNames": true: a group is a pool of unique names.');
+        } else {
+          built.nameGroup = type.nameGroup;
+        }
+      }
+      if (type.renameCost !== undefined) {
+        const cost = type.renameCost;
+        if (!isObject(cost)) {
+          problem(`${at}/renameCost`, 'Must be an object with "item" and "amount", or left out for free renames.');
+        } else {
+          unknownFields(cost, ["item", "amount"], `${at}/renameCost`);
+          const okItem = typeof cost.item === "string" && ITEM_NAME_RE.test(cost.item);
+          if (!okItem) problem(`${at}/renameCost/item`, "Must be an item name: 1-64 letters, digits, . _ -, starting with a letter or digit.");
+          const okAmount = typeof cost.amount === "number" && Number.isSafeInteger(cost.amount) && cost.amount >= 1;
+          if (!okAmount) problem(`${at}/renameCost/amount`, "Must be a whole number from 1 to 2^53 - 1.");
+          if (okItem && okAmount) built.renameCost = { item: cost.item as string, amount: cost.amount as number };
+        }
+      }
+      if (type.releaseAfter !== undefined) {
+        const after = type.releaseAfter;
+        if (typeof after !== "number" || !Number.isInteger(after) || after < 1 || after > MAX_RELEASE_AFTER) {
+          problem(`${at}/releaseAfter`, `Must be a whole number of seconds from 1 to ${MAX_RELEASE_AFTER}, or left out.`);
+        } else if (type.uniqueNames !== true) {
+          problem(`${at}/releaseAfter`, 'Only with "uniqueNames": true: without it no name is held.');
+        } else {
+          built.releaseAfter = after;
+        }
       }
       if (type.description !== undefined) {
         if (typeof type.description !== "string" || type.description.length > MAX_DESCRIPTION) {

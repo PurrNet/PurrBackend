@@ -214,6 +214,27 @@ project declares the types in the access policy:
   everything it holds; deleting the player deletes every entity.
 - Ids are opaque (`ent_` and 22 characters). `public: true` lets other players read an entity's public values.
 
+#### Unique names and rename costs
+
+```json
+{ "name": "heroes", "player": "write", "maxPerPlayer": 3,
+  "uniqueNames": true, "nameGroup": "living", "renameCost": { "item": "name-change", "amount": 1 }, "releaseAfter": 86400 }
+```
+
+- `uniqueNames: true`: no two entities of the type hold the same name in a project scope. Names are compared ignoring
+  case, look-alike forms (full-width letters) and invisible characters; each keeps the spelling its player typed. A
+  taken name is `409 name_taken` (`field`, `pool`). Off by default. Turning it on keeps the duplicates there are;
+  only names given from then on are checked. Imported entities are not checked.
+- `nameGroup`: types naming the same group share one pool, so a pet cannot take a hero's name.
+- A rename frees the old name at once, and so does deleting the entity or the account. A change of case keeps the
+  claim. `releaseAfter` (seconds, up to 90 days) keeps an old name for its player that long first.
+- `renameCost`: a rename takes `amount` of `item` from the player's own inventory, in the same step as the rename.
+  Without it the rename is `402 rename_item_required` (`item`, `amount`) and nothing changes. Naming an entity when
+  it is created is free, and so is a server's rename unless its body says `"charge": true`. The item must be in the
+  catalog, kept per player, and not a bundle, a timed, instanced or pass item, nor one that grants on consume:
+  publishing a policy that names another is refused. It shows in the inventory history as a `consume` with `ref`
+  `rename:<entityId>`.
+
 ### Server tickets: how a game server knows who connected
 
 1. The client asks for a ticket: `POST /api/player/ticket` → `{ ticket: "pt_...", expiresAt }`.
@@ -718,6 +739,10 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 400 | `invalid_entity_name` | an entity's `name` that is not 1-64 characters of plain text | `field` |
 | 404 | `unknown_entity_type` | the type in the path is not one the project's access policy declares, or it is closed to players' clients (`player: "none"`): the same answer | |
 | 403 | `entity_limit`, `entity_total_limit` | the player has the most entities of this type (`maxPerPlayer`), or of all types together (16) | `limit`, `type` |
+| 409 | `name_taken` | the type keeps names unique (`uniqueNames`) and another entity of its pool holds this name, compared ignoring case, look-alike forms and invisible characters; nothing was changed. Names nothing of the holder | `field`, `pool` |
+| 402 | `rename_item_required` | the type's `renameCost` takes `amount` of `item` from the player's own inventory, and the player has fewer; nothing was changed | `item`, `amount` |
+| 409 | `rename_cost_unavailable` | the type's `renameCost` names an item the catalog cannot take now (removed, or changed into one a rename cannot consume): the studio fixes the catalog or the policy; nothing was changed | `item` |
+| 400 | `invalid_charge` | a server's rename with a `charge` that is not `true` or `false` | `field` |
 | 409 | `entity_retained` | a player deleting an entity that holds something the policy keeps past account deletion; only the game's server deletes it. Names nothing that is kept | |
 | 400 | `stat_wrong_entity` | a stat kept per player written through an entity's stats, or one kept per entity type written through the player's or another type's; nothing was changed | `index`, `name`, `entity` (the type it is kept per, or `null`) |
 | 400 | `entity_leaderboard` | `/me` or `/friends` of a leaderboard that ranks entities, not players | `name`, `entity` |

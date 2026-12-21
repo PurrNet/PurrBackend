@@ -55,6 +55,7 @@ import type {
   WriteFence,
 } from "./ports.ts";
 import { DatabaseBusyError, DeletionFencedError, EntityGoneError, FencedError, filePath, isFailure, MAX_INVENTORY_HISTORY, MAX_RANKED_PLAYERS, PLAYER_ENTITY, SEASON_CLAIM_DAYS } from "./ports.ts";
+import { NameTakenError, type EntityNaming } from "./ports.ts";
 import { dataProjectOf, dataRowBytes, fileProjectOf, ProjectDataLimitError, type ProjectDataLimits } from "./ports.ts";
 import {
   createMemoryConfigLog,
@@ -129,13 +130,16 @@ import {
   POLICY_SCHEMA,
   entityTypesOf,
   friendsOf,
+  namePoolOf,
   playerAccess,
   retainReason,
   validatePolicy,
   type AccessPolicy,
   type EntityType,
   type PlayerAccess,
+  type PolicyProblem,
 } from "./policy.ts";
+import { cleanName, MAX_NAME_LENGTH, nameKey } from "./names.ts";
 import type { AnalyticsSink, BanStore, HostedComputeMonth, ResolveRequest, TelemetryExport } from "./ports.ts";
 import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
 import type { HostingLiveAlertStore, HostingNotice, HostingNoticeClaim, HostingNoticeStore, ProjectPurge } from "./ports.ts";
@@ -1797,8 +1801,8 @@ export function createApp(deps: AppDeps): App {
       noted(ownerId, playerId, (fence) => entityStore.create(ownerId, playerId, entity, { ...options, ...fence }), (result): Written[] =>
         result === undefined || result.ok ? [{ kind: "entity", entityId: entity.entityId }] : []
       ),
-    rename: (ownerId, playerId, entityId, name) =>
-      noted(ownerId, playerId, (fence) => entityStore.rename(ownerId, playerId, entityId, name, fence), (renamed): Written[] =>
+    rename: (ownerId, playerId, entityId, name, _fence, naming) =>
+      noted(ownerId, playerId, (fence) => entityStore.rename(ownerId, playerId, entityId, name, fence, naming), (renamed): Written[] =>
         renamed === false ? [] : [{ kind: "entity", entityId }]
       ),
   };
@@ -1935,7 +1939,11 @@ export function createApp(deps: AppDeps): App {
         ownerId,
         playerId,
         (fence) => inventoryBase.apply(ownerId, playerId, operations, { ...options, ...fence, ...inRegistry(entityId) }, entityId),
-        (result): Written[] => (result === undefined || result.ok ? [{ kind: "inventory", entityId }] : [])
+        // A paid rename wrote the entity's row too: a late one goes like a late rename (`removeLate`).
+        (result): Written[] =>
+          result === undefined || result.ok
+            ? [{ kind: "inventory", entityId }, ...(options.rename ? [{ kind: "entity" as const, entityId: options.rename.entityId }] : [])]
+            : []
       );
     },
     // A payment order is the player's own: fenced and noted like their inventory, and removed with it (`deleteWrittenBy`).
@@ -2893,11 +2901,81 @@ export function createApp(deps: AppDeps): App {
 
   /** An entity's name: one line of plain text, 1-64 characters, cleaned like a leaderboard name. */
   function entityNameOf(value: unknown): string {
-    const name = typeof value === "string" && value.length <= 64 ? leaderboardNameOf(value) : null;
-    if (name === null) {
+    const name = typeof value === "string" && value.length <= MAX_NAME_LENGTH ? cleanName(value) : null;
+    // A name of nothing but ignorable characters would be one key ("") shared by every such name.
+    if (name === null || nameKey(name) === "") {
       throw new HttpError(400, "name must be 1-64 characters of plain text", { code: "invalid_entity_name", field: "name" });
     }
     return name;
+  }
+
+  /** How giving an entity of `type` the name `name` at `at` claims it (`EntityNaming`). */
+  function namingOf(type: EntityType, name: string, at: Date): EntityNaming {
+    return { pool: namePoolOf(type), key: nameKey(name), at: at.toISOString(), releaseAfterMs: (type.releaseAfter ?? 0) * 1000 };
+  }
+
+  /** The refusal of a name another entity of the pool holds: the caller's own input and the pool, nothing of the holder. */
+  function nameTaken(type: EntityType): HttpError {
+    const pool = namePoolOf(type) ?? `type:${type.name}`;
+    const shared = type.nameGroup !== undefined ? ` (name group "${type.nameGroup}")` : ` (${type.name})`;
+    return new HttpError(409, `This name is taken in this game${shared}: name must be one no other entity holds; nothing was changed`, {
+      code: "name_taken",
+      field: "name",
+      pool,
+    });
+  }
+
+  /**
+   * Renames one of the player's entities, paying `type.renameCost` from the player's own inventory in the same step
+   * when `paid`; `false` when there is no such entity. Refused, nothing changes: `name_taken`, `rename_item_required`
+   * (the player lacks the item), `rename_cost_unavailable` (the catalog cannot take it: the studio's to fix).
+   */
+  async function renameEntity(subject: Subject, type: EntityType, entityId: string, name: string, paid: boolean): Promise<boolean> {
+    const { project, playerId } = subject;
+    const owner = project.ownerId;
+    const cost = paid ? type.renameCost : undefined;
+    try {
+      if (!cost) return await registryOf().rename(owner, playerId, entityId, name, undefined, namingOf(type, name, now()));
+      const unavailable = () =>
+        new HttpError(409, `Renaming ${type.name} costs "${cost.item}", which the item catalog cannot take now (missing, or not a plain item kept per player); nothing was changed`, {
+          code: "rename_cost_unavailable",
+          item: cost.item,
+        });
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const { catalog, stored, unreadable } = await itemCatalogOf(owner);
+        const definition = unreadable ? undefined : catalog.items.find((i) => i.name === cost.item);
+        if (!definition || renameCostProblem(definition, catalog) !== null) throw unavailable();
+        const at = now();
+        const operation: InventoryOperation = { op: "consume", item: cost.item, amount: cost.amount, maxStack: definition.maxStack, ref: `rename:${entityId}` };
+        const result = await inventory.apply(owner, playerId, [operation], {
+          at: at.toISOString(),
+          definitions: stored,
+          actor: subject.actor === "server" ? "server" : "player",
+          rename: { entityId, name, naming: namingOf(type, name, at) },
+        });
+        if (result.ok) {
+          // The player's own inventory changed, as any consume of it says.
+          const left = result.stacks.find((s) => s.item === cost.item)?.count ?? 0;
+          await raiseEvents(project, playerId, subject.actor === "server" ? "server" : "player", [
+            { type: "inventory.changed", entity: null, data: { op: "consume", item: cost.item, delta: -cost.amount, count: left } },
+          ]);
+          return true;
+        }
+        if (result.reason === "insufficient_items") {
+          throw new HttpError(402, `Renaming ${type.name} takes ${cost.amount} "${cost.item}" from the player's inventory, and the player has fewer; nothing was changed`, {
+            code: "rename_item_required",
+            item: cost.item,
+            amount: cost.amount,
+          });
+        }
+        if (result.reason !== "definitions_changed") throw unavailable();
+      }
+      throw new HttpError(409, "The item catalog changed while this was written; nothing was changed: send it again", { code: "definitions_changed" });
+    } catch (err) {
+      if (err instanceof NameTakenError) throw nameTaken(type);
+      if (err instanceof EntityGoneError) return false;
+      throw err;
+    }
   }
 
   /** An entity as every route answers it, whoever asks: what the registry holds, never what the entity holds. */
@@ -3005,14 +3083,21 @@ export function createApp(deps: AppDeps): App {
       manages();
       const body = await readJsonObject(request, limits.maxJsonBodyBytes);
       onlyFields(body, ["name"]);
+      const at = now();
       const entity: EntityRecord = {
         entityId: `ent_${randomBytes(16).toString("base64url")}`,
         type: type.name,
         name: entityNameOf(body.name),
-        createdAt: now().toISOString(),
+        createdAt: at.toISOString(),
       };
-      // Both limits are checked in the store, in the same step as the insert: creates at once never pass one together.
-      const result = await registry.create(owner, playerId, entity, { maxOfType: type.maxPerPlayer, maxTotal: MAX_ENTITIES_PER_PLAYER });
+      // Both limits, and a unique name, are checked in the store, in the same step as the insert: creates at once
+      // never pass one together. Naming one at its creation is free.
+      const naming = namePoolOf(type) === null ? {} : { naming: namingOf(type, entity.name, at) };
+      const result = await registry
+        .create(owner, playerId, entity, { maxOfType: type.maxPerPlayer, maxTotal: MAX_ENTITIES_PER_PLAYER, ...naming })
+        .catch((err: unknown) => {
+          throw err instanceof NameTakenError ? nameTaken(type) : err;
+        });
       if (result.ok) return json(entityResponse(result.entity));
       if (result.reason === "type_limit") {
         throw new HttpError(
@@ -3048,9 +3133,16 @@ export function createApp(deps: AppDeps): App {
     if (request.method === "PATCH") {
       manages();
       const body = await readJsonObject(request, limits.maxJsonBodyBytes);
-      onlyFields(body, ["name"]);
+      // A server's rename is free unless it asks to charge the player (`renameCost`); a player's always pays.
+      onlyFields(body, subject.actor === "server" ? ["name", "charge"] : ["name"]);
+      if (body.charge !== undefined && typeof body.charge !== "boolean") {
+        throw new HttpError(400, "charge must be true or false, or left out (a server's rename is free unless it is true)", { code: "invalid_charge", field: "charge" });
+      }
       const renamed = entityNameOf(body.name);
-      if (!(await registry.rename(owner, playerId, entityId, renamed))) throw noSuchEntity();
+      // The same name exactly: nothing to change, and nothing to pay.
+      if (renamed === record.name) return json(entityResponse(record));
+      const paid = subject.actor === "player" || body.charge === true;
+      if (!(await renameEntity(subject, type, entityId, renamed, paid))) throw noSuchEntity();
       return json(entityResponse({ ...record, name: renamed }));
     }
     if (request.method === "DELETE") {
@@ -3081,7 +3173,12 @@ export function createApp(deps: AppDeps): App {
       // for the player to walk away from.
       if (await holdsRetained()) {
         const unbounded = { maxOfType: Number.MAX_SAFE_INTEGER, maxTotal: Number.MAX_SAFE_INTEGER };
-        const restored = await registry.create(owner, playerId, record, unbounded);
+        // Its name back with it when nobody took it meanwhile; otherwise without a claim, as an entity from before the
+        // type kept names unique: the ban matters more than the name.
+        const naming = namePoolOf(type) === null ? {} : { naming: namingOf(type, record.name, now()) };
+        const restored = await registry
+          .create(owner, playerId, record, { ...unbounded, ...naming })
+          .catch((err: unknown) => (err instanceof NameTakenError ? registry.create(owner, playerId, record, unbounded) : Promise.reject(err)));
         if (!restored.ok) throw new Error("a deleted entity could not be restored");
         throw retained();
       }
@@ -3834,6 +3931,8 @@ export function createApp(deps: AppDeps): App {
     const tradeCounts = await inventory.tradeCounts(project.ownerId, playerId);
     // Every payment order of theirs, newest first: what they bought, where, what it granted and what a refund left owed.
     const orders = (await inventory.orders(project.ownerId, playerId, { at })).map(orderResponse);
+    // The names their entities hold in pools of unique names, and old names still kept for them after a rename.
+    const entityNames = entities ? await entities.names(project.ownerId, playerId) : [];
 
     // What the log holds about this player is part of what is held about them.
     const subjectHash = privacySubject(project.ownerId, playerId);
@@ -3872,6 +3971,9 @@ export function createApp(deps: AppDeps): App {
         // Every season tier the player claimed, free and premium apart.
         seasonClaims: own.seasonClaims,
         ...(exported.length > 0 ? { entities: exported } : {}),
+        // Names claimed by their entities (`pool`, the compared `key`, `entityId`, `claimedAt`, `reservedUntil` for an
+        // old name still kept for them): there only when there is one.
+        ...(entityNames.length > 0 ? { entityNames } : {}),
         // The name the player is shown under on leaderboards, as last seen at sign-in; null when never stored.
         leaderboardName,
         friends: friendList,
@@ -5318,7 +5420,7 @@ export function createApp(deps: AppDeps): App {
     }
 
     if (request.method === "PUT") {
-      const checked = validatePolicy(await readJsonObject(request, limits.maxJsonBodyBytes));
+      const checked = await checkPolicy(owner, await readJsonObject(request, limits.maxJsonBodyBytes));
       if (!checked.ok) {
         // The first problem is in the message itself, for callers that only show the message.
         const [first] = checked.problems;
@@ -5354,10 +5456,47 @@ export function createApp(deps: AppDeps): App {
    * key only, like the replacement it rehearses.
    */
   async function accessPolicyCheck(request: Request): Promise<Response> {
-    await requireAdminKey(request);
+    const project = await requireAdminKey(request);
     if (request.method !== "POST") throw methodNotAllowed("POST");
-    const checked = validatePolicy(await readJsonObject(request, limits.maxJsonBodyBytes));
+    const checked = await checkPolicy(project.ownerId, await readJsonObject(request, limits.maxJsonBodyBytes));
     return json(checked.ok ? { valid: true, policy: checked.policy } : { valid: false, problems: checked.problems });
+  }
+
+  /**
+   * A policy judged as it would be stored for `ownerId`: by its schema (`validatePolicy`), and then every rename cost
+   * against the scope's item catalog as stored now: a cost no rename could pay is refused when it is published, not
+   * found out by the first player who renames.
+   */
+  async function checkPolicy(ownerId: string, input: unknown): Promise<ReturnType<typeof validatePolicy>> {
+    const checked = validatePolicy(input);
+    if (!checked.ok) return checked;
+    const types = checked.policy.entities ?? [];
+    if (!types.some((t) => t.renameCost)) return checked;
+    const { catalog, unreadable } = await itemCatalogOf(ownerId);
+    const problems: PolicyProblem[] = [];
+    types.forEach((type, i) => {
+      if (!type.renameCost) return;
+      const path = `/entities/${i}/renameCost/item`;
+      const item = type.renameCost.item;
+      const definition = unreadable ? undefined : catalog.items.find((d) => d.name === item);
+      if (!definition) problems.push({ path, message: `"${item}" is not in this scope's item catalog: add it there first, then publish this policy.` });
+      else {
+        const problem = renameCostProblem(definition, catalog);
+        if (problem) problems.push({ path, message: `"${item}" cannot pay for a rename: ${problem}.` });
+      }
+    });
+    return problems.length > 0 ? { ok: false, problems } : checked;
+  }
+
+  /** Why a catalog item cannot be what a rename takes, or null: a plain item or currency kept per player. */
+  function renameCostProblem(definition: ItemDefinition, catalog: ItemCatalog): string | null {
+    if (definition.entity !== undefined) return `it is kept per ${definition.entity}, and a rename is paid from the player's own inventory`;
+    if (definition.duration !== undefined) return "it is a timed item, which is never consumed";
+    if (definition.contents !== undefined) return "it is a bundle, which is never held";
+    if (definition.instanced) return "it is instanced, and consumed only by instance id";
+    if (definition.consumeGrants !== undefined) return "consuming it grants other items";
+    if (passesOf(catalog).has(definition.name)) return "it is a battle pass's pass item";
+    return null;
   }
 
   // --- /api/admin/scopes ------------------------------------------------------
@@ -5915,13 +6054,8 @@ export function createApp(deps: AppDeps): App {
 
   /** The name a player has on leaderboards, from their sign-in: one line, bounded; null when nothing is left of it. */
   function leaderboardNameOf(value: unknown): string | null {
-    // Control characters, and the invisible ones that reorder or hide text (direction marks, overrides and isolates,
-    // zero-width characters, the byte order mark): a name never looks like more, or less, than what it says.
-    const name =
-      typeof value === "string"
-        ? value.replace(/[\u0000-\u001f\u007f-\u009f؜᠎​-‏‪-‮⁠-⁩﻿]/g, "").trim().slice(0, 64)
-        : "";
-    return name || null;
+    // The same cleaning as every name a player shows to others (names.ts).
+    return cleanName(value);
   }
 
   /**
