@@ -193,7 +193,7 @@ function connect(): Promise<Postgres> {
         await pool.query(`DROP FUNCTION IF EXISTS ${schema}.refuse_history() CASCADE`);
         await pool.query(
           `TRUNCATE ${schema}.player_data, ${schema}.player_files, ${schema}.access_policies, ${schema}.privacy_log, ${schema}.config_log, ${schema}.server_tickets, ${schema}.player_bans, ` +
-            `${schema}.stat_definitions, ${schema}.player_stats, ${schema}.leaderboard_names, ${schema}.player_friends, ${schema}.player_blocks_kept, ${schema}.player_friend_codes, ${schema}.player_entities, ` +
+            `${schema}.stat_definitions, ${schema}.player_stats, ${schema}.leaderboard_names, ${schema}.player_friends, ${schema}.player_blocks_kept, ${schema}.player_friend_codes, ${schema}.player_entities, ${schema}.name_claims, ` +
             `${schema}.item_definitions, ${schema}.player_inventory, ${schema}.player_inventory_history, ${schema}.player_purchase_counts, ` +
             `${schema}.player_item_instances, ${schema}.player_season_claims, ${schema}.season_calendars, ${schema}.player_trades, ${schema}.player_trade_counts, ${schema}.player_orders, ${schema}.payment_settings, ${schema}.function_settings, ` +
             `${schema}.function_schedules, ${schema}.function_schedule_states, ${schema}.function_schedule_runs, ` +

@@ -190,13 +190,17 @@ export interface AccountOperations {
   providers(): string[];
   /**
    * `admit` is asked about the proven player id before any session is made (a ban, `BanStore`); when it throws,
-   * nothing is stored and the error is the answer.
+   * nothing is stored and the error is the answer. `names`, the project's rules for display names: with `unique`, the
+   * claim a name would take (`PLAYER_NAME_POOL`). A sign-in never fails over a name: a name another player holds is not
+   * taken; an existing account keeps its own, a new one gets the name with a short suffix made from its id. An existing
+   * account's sign-in under another name is the player's own rename: kept to its old name when `selfRename` is false
+   * or the cooldown has not run out.
    */
   signIn(
     project: ProjectContext,
     provider: string,
     credentials: Record<string, unknown>,
-    options?: { admit?: (playerId: string) => Promise<void> }
+    options?: { admit?: (playerId: string) => Promise<void>; names?: PlayerNaming }
   ): Promise<Session | Failure>;
   /**
    * Account links, as on the website (its player-auth/identities.ts): several
@@ -208,8 +212,23 @@ export interface AccountOperations {
   listLinks(project: ProjectContext, playerId: string): Promise<LinkedIdentity[]>;
   link(project: ProjectContext, playerId: string, provider: string, credentials: Record<string, unknown>): Promise<boolean | Failure>;
   unlink(project: ProjectContext, playerId: string, identityId: string): Promise<boolean | Failure>;
-  rename(project: ProjectContext, playerId: string, displayName: string): Promise<void>;
-  /** Removes the account, its credentials and every session. */
+  /**
+   * Renames the account; false when there is none. With `names.unique`, the account takes the name's claim in the same
+   * step (its old one released or reserved), or throws `NameTakenError` and changes nothing. A name with the same key as
+   * the account's own keeps its claim. With `own` (the player's own rename, or a server's that charges), it waits out
+   * `names.cooldownMs` since the last own rename (`RenameCooldownError`) and restarts it.
+   */
+  rename(project: ProjectContext, playerId: string, displayName: string, names?: PlayerNaming, own?: boolean): Promise<boolean>;
+  /**
+   * Who holds the display name `key` at `at` (`EntityStore.nameHolder` for `PLAYER_NAME_POOL`), with the name the
+   * account goes by now; null for none. A read across one project scope's players, by one exact key.
+   */
+  nameHolder(project: ProjectContext, key: string, at: string): Promise<(NameHolder & { displayName: string }) | null>;
+  /** Frees the display name `key` when it is a reservation of the player's; false when it is not. */
+  releaseReservation(project: ProjectContext, playerId: string, key: string): Promise<boolean>;
+  /** For an export: when the player last renamed themselves (null: never) and the display names they claim or keep. */
+  nameRecord(project: ProjectContext, playerId: string): Promise<{ renamedAt: string | null; names: NameClaim[] }>;
+  /** Removes the account, its credentials, every session and its name's claims. */
   deleteAccount(project: ProjectContext, playerId: string): Promise<void>;
 }
 
@@ -235,6 +254,8 @@ export interface EntityRecord {
   type: string;
   name: string;
   createdAt: string;
+  /** When its player last renamed it (or a server that charged them), for the rename cooldown; left out: never. */
+  renamedAt?: string;
 }
 
 export type EntityCreateResult =
@@ -243,13 +264,94 @@ export type EntityCreateResult =
   | { ok: false; reason: "type_limit" | "total_limit" };
 
 /**
+ * How an entity's name is claimed in its pool of unique names (`name_claims`), in the same atomic step as the create
+ * or rename that gives it. A pool is a project scope's (its owner id) `type:<type>` or `group:<nameGroup>`.
+ *
+ * A claim is held by one entity. It is live while that entity is registered, or while it is a reservation
+ * (`releaseAfterMs`) that has not run out; anything else is stale and taken over. A live claim of another holder
+ * refuses the name (`NameTakenError`); a reservation is no bar to its own player. Giving a name releases every other
+ * claim the entity held (or reserves it, with `releaseAfterMs`), whatever pool: one entity, one name.
+ */
+export interface EntityNaming {
+  /** The pool; null: the type keeps no names unique: nothing is claimed, the entity's claims are only released. */
+  pool: string | null;
+  /** The name's key (`nameKey` in names.ts). */
+  key: string;
+  /** Now, as the request decided it: when the claim is made and a reservation's end is counted from. */
+  at: string;
+  /** How long a released name stays reserved for its player; 0: freed at once. */
+  releaseAfterMs: number;
+  /**
+   * Set on a rename that is the player's own (theirs, or a server's that charges): it waits out the cooldown since
+   * the last such rename (`RenameCooldownError`), checked and recorded in the rename's own step. Left out (a server's
+   * rename): neither held to the cooldown nor restarting it. Only renames read it.
+   */
+  playerRename?: { cooldownMs: number };
+}
+
+/**
+ * How a project keeps players' display names (the policy's `players`), for the sign-in and a rename, counted from
+ * `at`. With `unique`, names are claimed in `PLAYER_NAME_POOL`; a player's claim's entity id is `PLAYER_ENTITY`.
+ */
+export interface PlayerNaming {
+  /** The key of a name (`nameKey`), or null when nothing of it is left to compare. */
+  keyOf(displayName: string): string | null;
+  /** Whether names are kept unique (`players.uniqueNames`). */
+  unique: boolean;
+  at: string;
+  releaseAfterMs: number;
+  /** Whether a player's own client and sign-in may change the name (`players.rename` "player"). */
+  selfRename: boolean;
+  /** The least time between a player's own renames (`players.renameCooldown`); 0: none. */
+  cooldownMs: number;
+}
+
+/** A rename refused in its own atomic step: the player's last own rename is less than the cooldown ago. */
+export class RenameCooldownError extends Error {
+  /** When the next rename of the player's own is allowed (ISO time). */
+  until: string;
+  constructor(until: string) {
+    super("the cooldown since the last rename has not run out; nothing was written");
+    this.name = "RenameCooldownError";
+    this.until = until;
+  }
+}
+
+/** Whether a rename at `at` waits for the last one at `renamedAt`: when it may happen, else null. */
+export function cooldownUntil(renamedAt: string | null, at: string, cooldownMs: number): string | null {
+  if (renamedAt === null || cooldownMs <= 0) return null;
+  const until = Date.parse(renamedAt) + cooldownMs;
+  return until > Date.parse(at) ? new Date(until).toISOString() : null;
+}
+
+/** A name claimed (or reserved) by one of the player's entities, for an export. */
+export interface NameClaim {
+  pool: string;
+  key: string;
+  entityId: string;
+  claimedAt: string;
+  /** Set on a name kept for the player after a rename: until when. */
+  reservedUntil: string | null;
+}
+
+/** A create or rename refused in its own atomic step: another holder has the name in the pool; nothing was written. */
+export class NameTakenError extends Error {
+  constructor() {
+    super("the name is taken in its pool; nothing was written");
+    this.name = "NameTakenError";
+  }
+}
+
+/**
  * The registry of a player's entities: which exist under a root, of which type, under which name. Data, files
  * and stats of an entity live in their own stores, addressed by the same owner, root and entity id; a write to
  * one checks in its own atomic step that the row here still exists (`WriteFence.registered`), so nothing lands
  * under an entity that was deleted. Every method takes the owner and the root player.
  *
- * The one exception is `find`: looking an entity up by its id alone, within one owner. It is read-only, takes
- * an exact id (never a prefix or a name), and hands back only the row.
+ * The exceptions are `find`: looking an entity up by its id alone, within one owner. It is read-only, takes
+ * an exact id (never a prefix or a name), and hands back only the row. And `nameHolder`: who holds one exact name
+ * key of one pool within one owner, read-only, for a player's check of a name (answered as free or not, nothing of
+ * the holder) and a studio's server (the holder).
  */
 export interface EntityStore {
   get(ownerId: string, playerId: string, entityId: string): Promise<EntityRecord | null>;
@@ -266,21 +368,42 @@ export interface EntityStore {
     ownerId: string,
     playerId: string,
     entity: EntityRecord,
-    options: { maxOfType: number; maxTotal: number } & WriteFence
+    options: { maxOfType: number; maxTotal: number; naming?: EntityNaming } & WriteFence
   ): Promise<EntityCreateResult>;
   /**
    * Changes the name; true when there was such an entity. The row becomes this write's (`WriteFence.writeId`).
-   * A fenced rename changes only a row of its own generation: another generation's is absent to it.
+   * A fenced rename changes only a row of its own generation: another generation's is absent to it. With `naming`,
+   * the name is claimed in the same step (`EntityNaming`): `NameTakenError` when another holds it, and nothing changes.
    */
-  rename(ownerId: string, playerId: string, entityId: string, name: string, fence?: WriteFence): Promise<boolean>;
+  rename(ownerId: string, playerId: string, entityId: string, name: string, fence?: WriteFence, naming?: EntityNaming): Promise<boolean>;
   /**
-   * Removes the row; true when there was one. From then on every write to the entity is refused, so what it
-   * held can be removed after without anything landing behind. With `ifWriteId`, only while the row is still
-   * the one that write left (atomic).
+   * Removes the row and every name it claimed or reserved; true when there was one. From then on every write to the
+   * entity is refused, so what it held can be removed after without anything landing behind. With `ifWriteId`, only
+   * while the row is still the one that write left (atomic).
    */
   delete(ownerId: string, playerId: string, entityId: string, ifWriteId?: string): Promise<boolean>;
-  /** Removes every entity of the root (the player's account is being deleted, under `deletion`: `DeletionFence`). */
+  /**
+   * Removes every entity of the root and every name they claimed or reserved (the player's account is being deleted,
+   * under `deletion`: `DeletionFence`).
+   */
   deleteAll(ownerId: string, playerId: string, deletion?: DeletionFence): Promise<void>;
+  /** The names the root's entities claim or keep reserved, for an export; oldest first. */
+  names(ownerId: string, playerId: string): Promise<NameClaim[]>;
+  /**
+   * Who holds the name `key` of `pool` at `at`: a registered entity's claim, or a reservation that has not run out;
+   * null for none (a stale claim holds nothing).
+   */
+  nameHolder(ownerId: string, pool: string, key: string, at: string): Promise<NameHolder | null>;
+  /** Frees the name `key` of `pool` when it is a reservation of the player's; false when it is not (in use, or none). */
+  releaseReservation(ownerId: string, playerId: string, pool: string, key: string): Promise<boolean>;
+}
+
+/** Who holds a name: a player's entity, or the player's own account (`entityId` `PLAYER_ENTITY`). */
+export interface NameHolder {
+  playerId: string;
+  entityId: string;
+  /** Set when the name is only kept for the player after a rename: until when. */
+  reservedUntil: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1440,8 +1563,8 @@ export interface InventoryOperation {
   /** The item is a season's pass: held once, until exactly this time (`InventoryGrant.until`). */
   until?: string;
   /**
-   * A claim's: the season's name; a grant's or a reclaim's made for a payment order: the order's id. Recorded as each
-   * history entry's `ref`.
+   * A claim's: the season's name; a grant's or a reclaim's made for a payment order: the order's id; a consume that
+   * pays for a rename: `rename:<entityId>`. Recorded as each history entry's `ref`.
    */
   ref?: string;
 }
@@ -2262,6 +2385,13 @@ export interface InventoryStore {
       productLimit?: number;
       /** With `order` only: the store's word it is still owed (`setFulfillment`), kept on the order in the same step. */
       fulfillment?: { receipt: string; dueAt: string };
+      /**
+       * A paid rename (the player's own inventory only, no order or claim): once the operations are decided, the
+       * player's entity takes `name` in the same step, exactly as `EntityStore.rename` with `naming` does it, in the
+       * registry the store shares its database with. `EntityGoneError` when the player has no such entity (of this
+       * generation), `NameTakenError` when the name is taken; either way nothing at all is written.
+       */
+      rename?: { entityId: string; name: string; naming: EntityNaming };
     } & WriteFence,
     entityId?: string
   ): Promise<InventoryApplyResult>;

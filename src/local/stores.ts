@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { claimVerdict, reservedUntilOf } from "../names.ts";
 import {
   checkProjectData,
   configActorKind,
@@ -6,6 +7,9 @@ import {
   DeletionFencedError,
   EntityGoneError,
   fileDownloadOwner,
+  NameTakenError,
+  RenameCooldownError,
+  cooldownUntil,
   dataProjectOf,
   fileProjectOf,
   filePath,
@@ -20,8 +24,10 @@ import type {
   ProjectDataLimits,
   DeletionFence,
   EntityCreateResult,
+  EntityNaming,
   EntityRecord,
   EntityStore,
+  NameClaim,
   RankedEntity,
   ConfigAction,
   ConfigArea,
@@ -171,15 +177,88 @@ function registryChecker(db: DatabaseSync): (ownerId: string, playerId: string, 
   };
 }
 
-type EntityRow = { player_id: string; entity_id: string; type: string; name: string; created_at: string };
+/**
+ * The naming steps of the registry in SQLite (`EntityNaming`), run inside a transaction of the caller: the entity
+ * store's create and rename, and an inventory's paid rename. SQLite runs one write at a time, so a name checked here is
+ * still free when it is written.
+ */
+function sqliteNaming(db: DatabaseSync) {
+  type ClaimRow = { player_id: string; entity_id: string; reserved_until: string | null };
+  const selectClaim = db.prepare("SELECT player_id, entity_id, reserved_until FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ?");
+  const registered = db.prepare("SELECT 1 FROM player_entities WHERE owner_id = ? AND player_id = ? AND entity_id = ?");
+  const removeClaim = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ?");
+  // The entity's other names it holds now (not its reservations): released, or reserved with `reserved_until`.
+  const releaseHeld = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL");
+  const reserveHeld = db.prepare(
+    "UPDATE name_claims SET reserved_until = ? WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL"
+  );
+  // One reservation per entity at most: renaming again and again never squats a trail of old names.
+  const dropReserved = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NOT NULL");
+  const insertClaim = db.prepare(
+    "INSERT INTO name_claims (owner_id, pool, name_key, player_id, entity_id, claimed_at, reserved_until, generation, write_id) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)"
+  );
+  const selectRow = db.prepare("SELECT generation, renamed_at FROM player_entities WHERE owner_id = ? AND player_id = ? AND entity_id = ?");
+  const updateName = db.prepare(
+    "UPDATE player_entities SET name = ?, write_id = COALESCE(?, write_id), renamed_at = COALESCE(?, renamed_at) WHERE owner_id = ? AND player_id = ? AND entity_id = ?"
+  );
+  /** Throws `NameTakenError` when another holder's live claim is on the name; writes nothing. */
+  const check = (ownerId: string, playerId: string, entityId: string, naming: EntityNaming | undefined) => {
+    if (!naming || naming.pool === null) return;
+    const claim = selectClaim.get(ownerId, naming.pool, naming.key) as ClaimRow | undefined;
+    if (!claim) return;
+    const live = registered.get(ownerId, claim.player_id, claim.entity_id) !== undefined;
+    const stored = { playerId: claim.player_id, entityId: claim.entity_id, reservedUntil: claim.reserved_until };
+    if (claimVerdict(stored, { playerId, entityId }, naming.at, live) === "taken") throw new NameTakenError();
+  };
+  /** The entity takes the name (checked by `check`); every other name it held is released or reserved. */
+  const take = (ownerId: string, playerId: string, entityId: string, naming: EntityNaming | undefined, fence: WriteFence) => {
+    if (!naming) return;
+    if (naming.pool !== null) removeClaim.run(ownerId, naming.pool, naming.key);
+    const until = reservedUntilOf(naming.at, naming.releaseAfterMs);
+    if (until === null) {
+      releaseHeld.run(ownerId, playerId, entityId);
+    } else {
+      dropReserved.run(ownerId, playerId, entityId);
+      reserveHeld.run(until, ownerId, playerId, entityId);
+    }
+    if (naming.pool !== null) {
+      insertClaim.run(ownerId, naming.pool, naming.key, playerId, entityId, naming.at, fence.generation ?? "", fence.writeId ?? "");
+    }
+  };
+  return {
+    check,
+    take,
+    /** A rename, its name taken in the same step; false when there is no such entity (of the fence's generation). */
+    rename(ownerId: string, playerId: string, entityId: string, name: string, fence: WriteFence, naming: EntityNaming | undefined): boolean {
+      const row = selectRow.get(ownerId, playerId, entityId) as { generation: string; renamed_at: string | null } | undefined;
+      // A fenced rename changes only a row of its own generation: another generation's is absent to it (`WriteFence`).
+      if (!row || (fence.generation !== undefined && row.generation !== fence.generation)) return false;
+      const own = naming?.playerRename;
+      const until = own ? cooldownUntil(row.renamed_at, naming.at, own.cooldownMs) : null;
+      if (until !== null) throw new RenameCooldownError(until);
+      check(ownerId, playerId, entityId, naming);
+      take(ownerId, playerId, entityId, naming, fence);
+      updateName.run(name, fence.writeId ?? null, own ? naming.at : null, ownerId, playerId, entityId);
+      return true;
+    },
+  };
+}
 
-const toEntityRecord = (row: EntityRow): EntityRecord => ({ entityId: row.entity_id, type: row.type, name: row.name, createdAt: row.created_at });
+type EntityRow = { player_id: string; entity_id: string; type: string; name: string; created_at: string; renamed_at: string | null };
+
+const toEntityRecord = (row: EntityRow): EntityRecord => ({
+  entityId: row.entity_id,
+  type: row.type,
+  name: row.name,
+  createdAt: row.created_at,
+  ...(row.renamed_at !== null ? { renamedAt: row.renamed_at } : {}),
+});
 
 /** The registry of entities in SQLite. A create counts and inserts in one transaction; SQLite runs one write at a time. */
 export function createSqliteEntityStore(db: DatabaseSync): EntityStore {
   const fenced = fenceChecker(db);
   const owned = deletionChecker(db);
-  const columns = "player_id, entity_id, type, name, created_at";
+  const columns = "player_id, entity_id, type, name, created_at, renamed_at";
   const selectOne = db.prepare(`SELECT ${columns} FROM player_entities WHERE owner_id = ? AND player_id = ? AND entity_id = ?`);
   const selectAll = db.prepare(`SELECT ${columns} FROM player_entities WHERE owner_id = ? AND player_id = ? ORDER BY created_at, entity_id`);
   const selectOfType = db.prepare(
@@ -195,18 +274,41 @@ export function createSqliteEntityStore(db: DatabaseSync): EntityStore {
   const insert = db.prepare(
     "INSERT INTO player_entities (owner_id, player_id, entity_id, type, name, created_at, generation, write_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
   );
-  // The row becomes the renaming write's (its write id; none: it keeps the one it had).
-  const updateName = db.prepare(
-    "UPDATE player_entities SET name = ?, write_id = COALESCE(?, write_id) WHERE owner_id = ? AND player_id = ? AND entity_id = ?"
-  );
-  // A fenced rename: only a row of its own generation. Another generation's row is absent to it (`WriteFence`).
-  const updateNameOfGeneration = db.prepare(
-    "UPDATE player_entities SET name = ?, write_id = COALESCE(?, write_id) WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND generation = ?"
-  );
+  const naming = sqliteNaming(db);
   const remove = db.prepare("DELETE FROM player_entities WHERE owner_id = ? AND player_id = ? AND entity_id = ?");
   const removeIfWrittenBy = db.prepare("DELETE FROM player_entities WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND write_id = ?");
   const removeAll = db.prepare("DELETE FROM player_entities WHERE owner_id = ? AND player_id = ?");
+  const removeClaimsOf = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ? AND entity_id = ?");
+  const removeAllClaims = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ?");
+  const selectClaims = db.prepare(
+    `SELECT pool, name_key, entity_id, claimed_at, reserved_until FROM name_claims WHERE owner_id = ? AND player_id = ?
+     ORDER BY claimed_at, pool, name_key`
+  );
+  const selectHolder = db.prepare(
+    `SELECT c.player_id, c.entity_id, c.reserved_until,
+            EXISTS (SELECT 1 FROM player_entities e WHERE e.owner_id = c.owner_id AND e.player_id = c.player_id AND e.entity_id = c.entity_id) AS registered
+     FROM name_claims c WHERE c.owner_id = ? AND c.pool = ? AND c.name_key = ?`
+  );
+  const removeReservation = db.prepare(
+    "DELETE FROM name_claims WHERE owner_id = ? AND player_id = ? AND pool = ? AND name_key = ? AND reserved_until IS NOT NULL"
+  );
   return {
+    async nameHolder(ownerId, pool, key, at) {
+      type Row = { player_id: string; entity_id: string; reserved_until: string | null; registered: number };
+      const row = selectHolder.get(ownerId, pool, key) as Row | undefined;
+      if (!row) return null;
+      const holds = row.reserved_until !== null ? Date.parse(row.reserved_until) > Date.parse(at) : Number(row.registered) === 1;
+      return holds ? { playerId: row.player_id, entityId: row.entity_id, reservedUntil: row.reserved_until } : null;
+    },
+    async releaseReservation(ownerId, playerId, pool, key) {
+      return Number(removeReservation.run(ownerId, playerId, pool, key).changes) > 0;
+    },
+    async names(ownerId, playerId) {
+      type Row = { pool: string; name_key: string; entity_id: string; claimed_at: string; reserved_until: string | null };
+      return (selectClaims.all(ownerId, playerId) as Row[]).map(
+        (row): NameClaim => ({ pool: row.pool, key: row.name_key, entityId: row.entity_id, claimedAt: row.claimed_at, reservedUntil: row.reserved_until })
+      );
+    },
     async get(ownerId, playerId, entityId) {
       const row = selectOne.get(ownerId, playerId, entityId) as EntityRow | undefined;
       return row ? toEntityRecord(row) : null;
@@ -230,51 +332,121 @@ export function createSqliteEntityStore(db: DatabaseSync): EntityStore {
         ) as { total: number | bigint; of_type: number | bigint };
         if (Number(held.of_type) >= options.maxOfType) return { ok: false, reason: "type_limit" };
         if (Number(held.total) >= options.maxTotal) return { ok: false, reason: "total_limit" };
+        naming.check(ownerId, playerId, entity.entityId, options.naming);
         insert.run(ownerId, playerId, entity.entityId, entity.type, entity.name, entity.createdAt, options.generation ?? "", options.writeId ?? "");
+        naming.take(ownerId, playerId, entity.entityId, options.naming, options);
         return { ok: true, entity: { entityId: entity.entityId, type: entity.type, name: entity.name, createdAt: entity.createdAt } };
       });
     },
-    async rename(ownerId, playerId, entityId, name, fence = {}) {
+    async rename(ownerId, playerId, entityId, name, fence = {}, given) {
       return transaction(db, () => {
         fenced(ownerId, fence);
-        const writeId = fence.writeId ?? null;
-        const changed =
-          fence.generation === undefined
-            ? updateName.run(name, writeId, ownerId, playerId, entityId)
-            : updateNameOfGeneration.run(name, writeId, ownerId, playerId, entityId, fence.generation);
-        return Number(changed.changes) > 0;
+        // The row becomes the renaming write's (its write id; none: it keeps the one it had).
+        return naming.rename(ownerId, playerId, entityId, name, fence, given);
       });
     },
     async delete(ownerId, playerId, entityId, ifWriteId) {
-      const removed = ifWriteId === undefined ? remove.run(ownerId, playerId, entityId) : removeIfWrittenBy.run(ownerId, playerId, entityId, ifWriteId);
-      return Number(removed.changes) > 0;
+      return transaction(db, () => {
+        const removed = ifWriteId === undefined ? remove.run(ownerId, playerId, entityId) : removeIfWrittenBy.run(ownerId, playerId, entityId, ifWriteId);
+        if (Number(removed.changes) === 0) return false;
+        removeClaimsOf.run(ownerId, playerId, entityId);
+        return true;
+      });
     },
     async deleteAll(ownerId, playerId, deletion) {
       transaction(db, () => {
         owned(deletion);
         removeAll.run(ownerId, playerId);
+        removeAllClaims.run(ownerId, playerId);
       });
     },
   };
 }
 
-/** The registry in memory, with the synchronous read a memory stats store's one step uses (`WriteFence.registered`). */
+/** The registry in memory, with the synchronous steps a memory store's one step uses (`WriteFence.registered`). */
 export interface MemoryEntityStore extends EntityStore {
   /** The entity's row, now (no await). */
   peek(ownerId: string, playerId: string, entityId: string): EntityRecord | undefined;
+  /** `rename` now (no await), for a paid rename in an inventory's one step: false when there is no such entity. */
+  renameNow(ownerId: string, playerId: string, entityId: string, name: string, fence: WriteFence, naming: EntityNaming): boolean;
 }
 
 /** The registry of entities in memory: for tests. Each write runs without awaiting, so it is atomic. */
 export function createMemoryEntityStore(): MemoryEntityStore {
-  type Row = EntityRecord & { ownerId: string; playerId: string; generation: string; writeId: string };
+  type Row = EntityRecord & { ownerId: string; playerId: string; generation: string; writeId: string; renamedAt?: string };
+  type Claim = NameClaim & { ownerId: string; playerId: string };
   let rows: Row[] = [];
-  const record = ({ entityId, type, name, createdAt }: Row): EntityRecord => ({ entityId, type, name, createdAt });
+  let claims: Claim[] = [];
+  const record = ({ entityId, type, name, createdAt, renamedAt }: Row): EntityRecord => ({
+    entityId,
+    type,
+    name,
+    createdAt,
+    ...(renamedAt !== undefined ? { renamedAt } : {}),
+  });
   const one = (ownerId: string, playerId: string, entityId: string) =>
     rows.find((r) => r.ownerId === ownerId && r.playerId === playerId && r.entityId === entityId);
+  /** Throws `NameTakenError` when the name cannot be the entity's; changes nothing. */
+  const checkName = (ownerId: string, playerId: string, entityId: string, naming: EntityNaming | undefined) => {
+    if (!naming || naming.pool === null) return;
+    const claim = claims.find((c) => c.ownerId === ownerId && c.pool === naming.pool && c.key === naming.key);
+    if (claim && claimVerdict(claim, { playerId, entityId }, naming.at, one(ownerId, claim.playerId, claim.entityId) !== undefined) === "taken") {
+      throw new NameTakenError();
+    }
+  };
+  /** The entity takes the name (checked by `checkName`); every other name it held is released or reserved. */
+  const takeName = (ownerId: string, playerId: string, entityId: string, naming: EntityNaming | undefined) => {
+    if (!naming) return;
+    const until = reservedUntilOf(naming.at, naming.releaseAfterMs);
+    const same = (c: Claim) => c.ownerId === ownerId && c.pool === naming.pool && c.key === naming.key;
+    claims = claims.flatMap((c): Claim[] => {
+      if (same(c)) return [];
+      if (c.ownerId !== ownerId || c.playerId !== playerId || c.entityId !== entityId) return [c];
+      // One reservation per entity at most: a new one replaces the last.
+      if (c.reservedUntil !== null) return until === null ? [c] : [];
+      return until === null ? [] : [{ ...c, reservedUntil: until }];
+    });
+    if (naming.pool !== null) {
+      claims.push({ ownerId, playerId, pool: naming.pool, key: naming.key, entityId, claimedAt: naming.at, reservedUntil: null });
+    }
+  };
+  const renameNow = (ownerId: string, playerId: string, entityId: string, name: string, fence: WriteFence, naming?: EntityNaming) => {
+    const row = one(ownerId, playerId, entityId);
+    // Another generation's row is absent to a fenced rename (`WriteFence`).
+    if (!row || (fence.generation !== undefined && row.generation !== fence.generation)) return false;
+    const own = naming?.playerRename;
+    const until = own ? cooldownUntil(row.renamedAt ?? null, naming.at, own.cooldownMs) : null;
+    if (until !== null) throw new RenameCooldownError(until);
+    checkName(ownerId, playerId, entityId, naming);
+    takeName(ownerId, playerId, entityId, naming);
+    row.name = name;
+    if (own) row.renamedAt = naming.at;
+    if (fence.writeId !== undefined) row.writeId = fence.writeId;
+    return true;
+  };
   return {
     peek(ownerId, playerId, entityId) {
       const row = one(ownerId, playerId, entityId);
       return row ? record(row) : undefined;
+    },
+    renameNow,
+    async names(ownerId, playerId) {
+      return claims
+        .filter((c) => c.ownerId === ownerId && c.playerId === playerId)
+        .sort((a, b) => byteOrder(a.claimedAt, b.claimedAt) || byteOrder(a.pool, b.pool) || byteOrder(a.key, b.key))
+        .map(({ pool, key, entityId, claimedAt, reservedUntil }) => ({ pool, key, entityId, claimedAt, reservedUntil }));
+    },
+    async nameHolder(ownerId, pool, key, at) {
+      const claim = claims.find((c) => c.ownerId === ownerId && c.pool === pool && c.key === key);
+      if (!claim) return null;
+      const holds =
+        claim.reservedUntil !== null ? Date.parse(claim.reservedUntil) > Date.parse(at) : one(ownerId, claim.playerId, claim.entityId) !== undefined;
+      return holds ? { playerId: claim.playerId, entityId: claim.entityId, reservedUntil: claim.reservedUntil } : null;
+    },
+    async releaseReservation(ownerId, playerId, pool, key) {
+      const before = claims.length;
+      claims = claims.filter((c) => !(c.ownerId === ownerId && c.playerId === playerId && c.pool === pool && c.key === key && c.reservedUntil !== null));
+      return claims.length < before;
     },
     async get(ownerId, playerId, entityId) {
       const row = one(ownerId, playerId, entityId);
@@ -298,6 +470,8 @@ export function createMemoryEntityStore(): MemoryEntityStore {
       );
       if (held.filter((r) => r.type === entity.type).length >= options.maxOfType) return { ok: false, reason: "type_limit" };
       if (held.length >= options.maxTotal) return { ok: false, reason: "total_limit" };
+      checkName(ownerId, playerId, entity.entityId, options.naming);
+      takeName(ownerId, playerId, entity.entityId, options.naming);
       const row: Row = {
         entityId: entity.entityId,
         type: entity.type,
@@ -311,22 +485,19 @@ export function createMemoryEntityStore(): MemoryEntityStore {
       rows.push(row);
       return { ok: true, entity: record(row) };
     },
-    async rename(ownerId, playerId, entityId, name, fence = {}) {
-      const row = one(ownerId, playerId, entityId);
-      // Another generation's row is absent to a fenced rename (`WriteFence`).
-      if (!row || (fence.generation !== undefined && row.generation !== fence.generation)) return false;
-      row.name = name;
-      if (fence.writeId !== undefined) row.writeId = fence.writeId;
-      return true;
+    async rename(ownerId, playerId, entityId, name, fence = {}, naming) {
+      return renameNow(ownerId, playerId, entityId, name, fence, naming);
     },
     async delete(ownerId, playerId, entityId, ifWriteId) {
       const row = one(ownerId, playerId, entityId);
       if (!row || (ifWriteId !== undefined && row.writeId !== ifWriteId)) return false;
       rows = rows.filter((r) => r !== row);
+      claims = claims.filter((c) => c.ownerId !== ownerId || c.playerId !== playerId || c.entityId !== entityId);
       return true;
     },
     async deleteAll(ownerId, playerId) {
       rows = rows.filter((r) => r.ownerId !== ownerId || r.playerId !== playerId);
+      claims = claims.filter((c) => c.ownerId !== ownerId || c.playerId !== playerId);
     },
   };
 }
@@ -2597,6 +2768,7 @@ export function createSqliteInventoryStore(
   const fenced = fenceChecker(db);
   const registered = registryChecker(db);
   const owned = deletionChecker(db);
+  const naming = sqliteNaming(db);
   const selectDefinitions = db.prepare("SELECT definitions FROM item_definitions WHERE owner_id = ?");
   const upsertDefinitions = db.prepare(
     `INSERT INTO item_definitions (owner_id, definitions, updated_at) VALUES (?, ?, ?)
@@ -3279,6 +3451,12 @@ export function createSqliteInventoryStore(
           { player: actor === "player" }
         );
         if (!("ok" in result)) return inventoryRefusal(result);
+        // A paid rename, in this transaction: refused, it rolls back with everything else.
+        if (options.rename) {
+          if (entityId !== PLAYER_ENTITY || claim || step) throw new Error("a paid rename is paid from the player's own inventory, with no claim or order");
+          const { entityId: renamed, name, naming: given } = options.rename;
+          if (!naming.rename(ownerId, playerId, renamed, name, { generation, writeId }, given)) throw new EntityGoneError();
+        }
         // What ran out long enough ago goes with this write; a run-out item it touches is written again below.
         removeRunOut.run(ownerId, playerId, entityId, runOutCutoff(at));
         const stacks = result.counts.map(({ item, after, expiresAt, changed, held }): InventoryStack => {
@@ -3901,6 +4079,12 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
         { player: actor === "player" }
       );
       if (!("ok" in result)) return inventoryRefusal(result);
+      // A paid rename, before anything of the inventory is written: refused, it leaves nothing changed.
+      if (options.rename) {
+        if (entityId !== PLAYER_ENTITY || claim || step) throw new Error("a paid rename is paid from the player's own inventory, with no claim or order");
+        const { entityId: renamed, name, naming } = options.rename;
+        if (!registry?.renameNow(ownerId, playerId, renamed, name, { generation, writeId }, naming)) throw new EntityGoneError();
+      }
       // What ran out long enough ago goes with this write; a run-out item it touches is written again below.
       const cutoff = runOutCutoff(when);
       rows = rows.filter((r) => !at(ownerId, playerId, entityId)(r) || r.expiresAt === null || r.expiresAt > cutoff);

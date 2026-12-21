@@ -248,6 +248,7 @@ test("a grant is refused on every route that is not its player's server route, a
     ["GET", "/api/project/data"], ["GET", "/api/admin/project/data"],
     ["GET", "/api/server/imports/playfab/A1B2"], ["PUT", "/api/server/imports/playfab/A1B2"],
     ["GET", `/api/server/entities/${ENT}`], ["GET", "/api/server/friend-codes/AAAAABBBBB"], ["GET", `/api/server/trades/${TRADE}`],
+    ["GET", "/api/server/names?name=Ash"], ["DELETE", "/api/server/names?name=Ash"],
     ["POST", `/api/server/trades/${TRADE}/approve`], ["POST", "/api/server/functions/rewardMatch"], ["POST", "/api/server/events"],
     // Configuration, support and erasure.
     ["GET", "/api/admin/policy"], ["PUT", "/api/admin/policy"], ["GET", "/api/admin/functions"], ["POST", "/api/admin/functions/signing-keys"],

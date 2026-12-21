@@ -872,6 +872,29 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE function_settings ADD COLUMN hosted_pending_at TEXT;
   `,
+  // Unique names (ports.ts EntityNaming): one row per name held in a pool of an owner, by one of a player's entities.
+  // The primary key settles two claims at once; the second index finds a player's and an entity's claims.
+  `
+  CREATE TABLE name_claims (
+    owner_id TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    name_key TEXT NOT NULL,
+    player_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    claimed_at TEXT NOT NULL,
+    reserved_until TEXT,
+    generation TEXT NOT NULL DEFAULT '',
+    write_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (owner_id, pool, name_key)
+  );
+  CREATE INDEX idx_name_claims_holder ON name_claims (owner_id, player_id, entity_id);
+  `,
+  // Rename cooldowns (ports.ts EntityNaming.playerRename, PlayerNaming.cooldownMs): when an entity or an account was
+  // last renamed by its player (or by a server that charged them); null: never.
+  `
+  ALTER TABLE player_entities ADD COLUMN renamed_at TEXT;
+  ALTER TABLE player_accounts ADD COLUMN renamed_at TEXT;
+  `,
 ];
 
 /** `dataProjectOf` (ports.ts) in SQLite. `project:` and `imports:` are both 8 characters long; `publisher:` is 10. */

@@ -86,7 +86,7 @@ test("every field the validator accepts is documented in the published schema, a
   // ...which the validator must accept whole,
   assert.deepEqual(validatePolicy(full), { ok: true, policy: full });
   // ...and must refuse as soon as any field the schema does not declare is added, at every level.
-  for (const target of [full, full.data, full.files, full.data.rules[0], full.files.rules[0], full.friends, full.entities?.[0]] as unknown as Record<string, unknown>[]) {
+  for (const target of [full, full.data, full.files, full.data.rules[0], full.files.rules[0], full.friends, full.entities?.[0], full.players, full.entities?.[0]?.renameCost] as unknown as Record<string, unknown>[]) {
     target.undocumented = true;
     const result = validatePolicy(full);
     assert.ok(!result.ok && result.problems.some((p) => p.path.endsWith("/undocumented")), JSON.stringify(result));

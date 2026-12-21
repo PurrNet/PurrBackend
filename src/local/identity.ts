@@ -1,8 +1,10 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { isFailure } from "../ports.ts";
-import type { AccountOperations, Failure, IdentityService, LinkedIdentity, Player, ProjectContext, Session } from "../ports.ts";
+import { claimVerdict, reservedUntilOf } from "../names.ts";
+import { PLAYER_NAME_POOL } from "../policy.ts";
+import { cooldownUntil, isFailure, NameTakenError, PLAYER_ENTITY, RenameCooldownError } from "../ports.ts";
+import type { AccountOperations, Failure, IdentityService, LinkedIdentity, Player, PlayerNaming, ProjectContext, Session } from "../ports.ts";
 import { scopedOwnerId } from "../scope.ts";
 import { transaction } from "./sqlite.ts";
 
@@ -149,6 +151,86 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
   );
 
+  // Players' display names, when the project keeps them unique: claims in the stores' `name_claims` table (the same
+  // database), pool `PLAYER_NAME_POOL`, entity id `PLAYER_ENTITY`. Only ever read and written inside a transaction.
+  const selectNameClaim = db.prepare("SELECT player_id, entity_id, reserved_until FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ?");
+  const deleteNameClaim = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ?");
+  const releaseHeldName = db.prepare(
+    "DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL"
+  );
+  // One reservation per account at most: a player renaming again and again never squats more than one old name.
+  const dropReservedNames = db.prepare(
+    "DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NOT NULL"
+  );
+  const reserveHeldName = db.prepare(
+    "UPDATE name_claims SET reserved_until = ? WHERE owner_id = ? AND pool = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL"
+  );
+  const insertNameClaim = db.prepare(
+    "INSERT INTO name_claims (owner_id, pool, name_key, player_id, entity_id, claimed_at, reserved_until, generation, write_id) VALUES (?, ?, ?, ?, ?, ?, NULL, '', '')"
+  );
+  const deleteAccountNames = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ?");
+  const deleteReservedName = db.prepare(
+    "DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ? AND player_id = ? AND reserved_until IS NOT NULL"
+  );
+  // The account's last own rename, for its cooldown (`PlayerNaming.cooldownMs`).
+  const selectAccountRenamed = db.prepare("SELECT display_name, renamed_at FROM player_accounts WHERE owner_id = ? AND player_id = ?");
+  const updateRenamedAt = db.prepare("UPDATE player_accounts SET renamed_at = ? WHERE owner_id = ? AND player_id = ?");
+
+  /**
+   * The name an existing account's sign-in under `asked` may take: `asked` when the player may rename themselves now,
+   * else the name it has. A sign-in never fails over a name.
+   */
+  function signInName(stored: { display_name: string; renamed_at: string | null }, asked: string, names: PlayerNaming): string {
+    if (asked === stored.display_name) return asked;
+    if (!names.selfRename || cooldownUntil(stored.renamed_at, names.at, names.cooldownMs) !== null) return stored.display_name;
+    return asked;
+  }
+
+  /** Whether the player may hold the name with this key: no claim, their own, or one no live account holds. */
+  function nameFree(ownerId: string, playerId: string, key: string, at: string): boolean {
+    const claim = selectNameClaim.get(ownerId, PLAYER_NAME_POOL, key) as
+      | { player_id: string; entity_id: string; reserved_until: string | null }
+      | undefined;
+    if (!claim) return true;
+    const live = selectAccountBorn.get(ownerId, claim.player_id) !== undefined;
+    const stored = { playerId: claim.player_id, entityId: claim.entity_id, reservedUntil: claim.reserved_until };
+    return claimVerdict(stored, { playerId, entityId: PLAYER_ENTITY }, at, live) === "free";
+  }
+
+  /** The player takes the name (checked free); the name they held before is released, or kept for them a while. */
+  function takeName(ownerId: string, playerId: string, key: string, names: PlayerNaming) {
+    deleteNameClaim.run(ownerId, PLAYER_NAME_POOL, key);
+    const until = reservedUntilOf(names.at, names.releaseAfterMs);
+    if (until === null) {
+      releaseHeldName.run(ownerId, PLAYER_NAME_POOL, playerId, PLAYER_ENTITY);
+    } else {
+      dropReservedNames.run(ownerId, PLAYER_NAME_POOL, playerId, PLAYER_ENTITY);
+      reserveHeldName.run(until, ownerId, PLAYER_NAME_POOL, playerId, PLAYER_ENTITY);
+    }
+    insertNameClaim.run(ownerId, PLAYER_NAME_POOL, key, playerId, PLAYER_ENTITY, names.at);
+  }
+
+  /**
+   * The name a signing-in account ends up with, its claim taken: the one asked for when it is free; else an existing
+   * account's own name (claimed when free: a duplicate from before the flag stays unclaimed), else the asked-for name
+   * with a short suffix from the player id, else `Player_<hash>`. Never refuses.
+   */
+  function settleName(ownerId: string, playerId: string, asked: string, names: PlayerNaming): string {
+    const stored = (selectAccountName.get(ownerId, playerId) as { display_name: string } | undefined)?.display_name;
+    const tag = sha256(`${ownerId}\n${playerId}`);
+    const candidates = [asked];
+    if (stored !== undefined) candidates.push(stored);
+    else candidates.push(`${asked.slice(0, MAX_DISPLAY_NAME - 6).trim()} #${tag.slice(0, 4)}`, `Player_${tag.slice(0, 8)}`);
+    for (const name of candidates) {
+      const key = names.keyOf(name);
+      if (key === null || !nameFree(ownerId, playerId, key, names.at)) continue;
+      takeName(ownerId, playerId, key, names);
+      return name;
+    }
+    // Every candidate held by someone else: an old account keeps its name unclaimed, as before the flag.
+    return stored ?? candidates[candidates.length - 1];
+  }
+
   /** The credential a password was checked against is still the username's: same hash, same account. */
   function credentialHolds(ownerId: string, username: string, passwordHash: string, playerId: string): boolean {
     const current = selectCredential.get(ownerId, username) as { password_hash: string; player_id: string } | undefined;
@@ -261,6 +343,16 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
           const bornNow = (selectAccountBorn.get(project.ownerId, identity.playerId) as { created_at: string } | undefined)?.created_at ?? null;
           if (bornNow !== bornAt) return false;
         }
+        // In the step that writes the account, so two sign-ins never both take a free name, nor a rename its cooldown twice.
+        const names = options.names;
+        const before = names
+          ? (selectAccountRenamed.get(project.ownerId, identity.playerId) as { display_name: string; renamed_at: string | null } | undefined)
+          : undefined;
+        if (names) {
+          // An existing account's sign-in under another name is the player's own rename.
+          if (before) identity.displayName = signInName(before, identity.displayName, names);
+          if (names.unique) identity.displayName = settleName(project.ownerId, identity.playerId, identity.displayName, names);
+        }
         deleteExpiredSessions.run(createdAt.toISOString());
         insertSession.run(
           sha256(sessionToken),
@@ -279,6 +371,7 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
           createdAt.toISOString(),
           createdAt.toISOString()
         );
+        if (names && before && identity.displayName !== before.display_name) updateRenamedAt.run(names.at, project.ownerId, identity.playerId);
         return true;
       });
       if (!issued) return SIGN_IN_CHANGED;
@@ -286,8 +379,21 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
       return { sessionToken, ...signedIn, expiresAt };
     },
 
-    async rename(project, playerId, displayName) {
-      transaction(db, () => {
+    async rename(project, playerId, displayName, names, own = false) {
+      return transaction(db, (): boolean => {
+        const account = selectAccountRenamed.get(project.ownerId, playerId) as { display_name: string; renamed_at: string | null } | undefined;
+        if (!account) return false;
+        // The same name exactly: nothing to change, and no cooldown to wait out or restart.
+        if (account.display_name === displayName) return true;
+        const at = names?.at ?? now().toISOString();
+        // The player's own rename waits out the cooldown, decided in the step that writes it.
+        const until = own && names ? cooldownUntil(account.renamed_at, at, names.cooldownMs) : null;
+        if (until !== null) throw new RenameCooldownError(until);
+        const key = names?.unique ? names.keyOf(displayName) : null;
+        if (names && key !== null) {
+          if (!nameFree(project.ownerId, playerId, key, names.at)) throw new NameTakenError();
+          takeName(project.ownerId, playerId, key, names);
+        }
         for (const table of ["player_accounts", "player_sessions", "player_credentials"]) {
           db.prepare(`UPDATE ${table} SET display_name = ? WHERE owner_id = ? AND player_id = ?`).run(
             displayName,
@@ -295,7 +401,39 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
             playerId
           );
         }
+        if (own) updateRenamedAt.run(at, project.ownerId, playerId);
+        return true;
       });
+    },
+
+    async nameHolder(project, key, at) {
+      const claim = selectNameClaim.get(project.ownerId, PLAYER_NAME_POOL, key) as
+        | { player_id: string; entity_id: string; reserved_until: string | null }
+        | undefined;
+      if (!claim) return null;
+      const account = selectAccountName.get(project.ownerId, claim.player_id) as { display_name: string } | undefined;
+      // A claim holds while its account lives; a reservation only until it runs out.
+      if (!account) return null;
+      if (claim.reserved_until !== null && Date.parse(claim.reserved_until) <= Date.parse(at)) return null;
+      return { playerId: claim.player_id, entityId: claim.entity_id, reservedUntil: claim.reserved_until, displayName: account.display_name };
+    },
+
+    async releaseReservation(project, playerId, key) {
+      return Number(deleteReservedName.run(project.ownerId, PLAYER_NAME_POOL, key, playerId).changes) > 0;
+    },
+
+    async nameRecord(project, playerId) {
+      const account = selectAccountRenamed.get(project.ownerId, playerId) as { renamed_at: string | null } | undefined;
+      type Row = { name_key: string; entity_id: string; claimed_at: string; reserved_until: string | null };
+      const rows = db
+        .prepare(
+          "SELECT name_key, entity_id, claimed_at, reserved_until FROM name_claims WHERE owner_id = ? AND pool = ? AND player_id = ? ORDER BY claimed_at, name_key"
+        )
+        .all(project.ownerId, PLAYER_NAME_POOL, playerId) as Row[];
+      return {
+        renamedAt: account?.renamed_at ?? null,
+        names: rows.map((r) => ({ pool: PLAYER_NAME_POOL, key: r.name_key, entityId: r.entity_id, claimedAt: r.claimed_at, reservedUntil: r.reserved_until })),
+      };
     },
 
     async deleteAccount(project, playerId) {
@@ -308,6 +446,8 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
         for (const table of ["player_identities", "player_accounts", "player_sessions", "player_credentials"]) {
           db.prepare(`DELETE FROM ${table} WHERE owner_id = ? AND player_id = ?`).run(project.ownerId, playerId);
         }
+        // Its names go with it, free for anyone at once.
+        deleteAccountNames.run(project.ownerId, playerId);
       });
     },
 
