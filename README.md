@@ -84,6 +84,8 @@ credential; anyone else gets the same 404 as a path that does not exist.
 | `POST`, `GET /api/lobby/auth` | sign in (`{ provider, credentials }` → `{ sessionToken, playerId, displayName, provider, expiresAt }`), validate a session. Local identity only; with website identity players sign in at the website |
 | `GET`, `POST`, `DELETE /api/lobby/auth/links` | the player's sign-in methods (local identity) |
 | `GET`, `PATCH /api/player` | `{ playerId, displayName, provider }`; rename |
+| `GET /api/player/name-check?name=&type=&entityId=` | whether a display name (or, with `type`, an entity name) is free for this player: `{ name, unique, available }` |
+| `GET /api/players/by-name/:name` | the player holding exactly this display name, `{ playerId, displayName }`, when the policy has `players.findByName` |
 | `DELETE /api/player` | **deletes the account**: every value and file, then the account → `{ deleted, account, kept, retained }` |
 | `GET /api/player/export` | one JSON document with everything saved for the player |
 | `GET /api/player/data`, `GET`, `PUT`, `DELETE /api/player/data/:key` | values: `{ value, ifVersion?, visibility? }`. With `ifVersion` the write happens only at that stored version (`0` = only if new), else 409 `version_conflict` |
@@ -236,11 +238,15 @@ project declares the types in the access policy:
   `rename:<entityId>`.
 - Each entity keeps at most one old name reserved: renaming again replaces the reservation, so nobody squats a
   trail of names.
+- `renameCooldown` (seconds, 1 to 365 days, works without `uniqueNames`): the least time between a player's own
+  renames of one entity; sooner is `409 rename_cooldown` with `until`, and takes no `renameCost`. A server's rename
+  neither waits nor restarts it unless it sends `"charge": true`.
 
 #### Unique player names (standalone sign-in only)
 
 ```json
-{ "version": 1, "data": { "...": "..." }, "files": { "...": "..." }, "players": { "uniqueNames": true, "releaseAfter": 86400 } }
+{ "version": 1, "data": { "...": "..." }, "files": { "...": "..." },
+  "players": { "uniqueNames": true, "releaseAfter": 86400, "rename": "server", "renameCooldown": 2592000, "findByName": true } }
 ```
 
 - `players.uniqueNames: true`: no two players of a project scope hold the same display name, compared like entity
@@ -249,9 +255,25 @@ project declares the types in the access policy:
   existing account signing in with someone else's name keeps its own.
 - A rename frees the old name at once (or keeps it for its player `releaseAfter` seconds, one at a time), and
   deleting the account frees it. Turning it on keeps existing duplicates.
-- Player names have their own pool and no rename cost: on a PostgreSQL deployment the sign-in and the inventory live
-  in different databases, so the two could not change in one step. With PurrNet sign-in the website owns names
+- `players.rename: "server"`: only the game's server or functions rename a player, `PATCH /api/server/players/:id`
+  `{ displayName, charge? }` (a hosted function may, for the player who called it), so the studio's code decides what
+  a rename takes. The player's own `PATCH /api/player` is `403 server_only`, and a sign-in under another name keeps the
+  old one. Left out (`"player"`): players rename themselves.
+- `renameCooldown` (seconds, on `players` and on entity types): the least time between a player's own renames;
+  sooner is `409 rename_cooldown` with `until`. A sign-in under another name keeps the old one meanwhile. A server's
+  rename neither waits nor restarts it unless it sends `charge: true`, which counts as the player's own (and, on an
+  entity type, takes its `renameCost`). Naming at creation starts no cooldown.
+- `players.findByName: true` (with `uniqueNames`): `GET /api/players/by-name/:name` finds a player by their exact
+  name. Off, players find each other only by friend code. `GET /api/player/name-check` tells a player whether a name
+  is free before they use it. Both share one budget (30 a minute per player).
+- Player names and entity names never share a pool: a player and their characters are different things. Player names
+  have no `renameCost` because on a PostgreSQL deployment the sign-in and the inventory live in different databases;
+  with `rename: "server"` a studio's function charges what it likes. With PurrNet sign-in the website owns names
   (`PATCH /api/player` is 501).
+- Moderation, with the secret key: `GET /api/server/names?name=&type=` says who holds a name
+  (`{ pool, holder: { playerId, entityId, reservedUntil } }`, `entityId` null for a player's own), `DELETE` frees a
+  name kept after a rename (a name in use is `409 name_in_use`: rename its holder), and the server rename routes
+  force a rename.
 
 ### Server tickets: how a game server knows who connected
 
@@ -278,7 +300,8 @@ of every relationship (`outgoing`, `incoming`, `friends`, `following`, `blocked`
 revealed: a request to someone who blocked you answers exactly like any other. Lists answer with an `ETag` for cheap
 polling. Limits: 200 friends plus requests sent, 500 blocks, 500 follows, friend changes 30 a minute.
 
-**Friend codes.** Nothing lists players or finds one by name. A player hands out a code instead
+**Friend codes.** Nothing lists players, and nothing finds one by name unless the studio turns on
+`players.findByName` (see "Unique player names"). A player hands out a code instead
 (`GET /api/player/friend-code` → `7K3QM-X9PDA`, 10 symbols of Crockford's base32); another looks it up with
 `GET /api/player/friend-codes/:code`. Lookups have their own budget (20 a minute); a reset makes the old code find
 nobody.
@@ -717,7 +740,7 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 403 | `public_key_required`, `secret_key_required`, `admin_key_required`, `support_grant_required`, `erasure_grant_required`, `hosting_grant_required` | the wrong kind of key for this route | |
 | 403 | `grant_other_player` | a support or erasure grant on a route for another player than the one the website minted it for; or a support grant minted for one player's view on a leaderboard, or the leaderboard's (which names no player) on a player's view | |
 | 403 | `erasure_grant_used` | an erasure grant sent again: the website answers each once (its deletion's one resolve, then the account's deletion), never again | |
-| 403 | `server_only` | a player writing or deleting a name only the game's server may change, writing a stat defined `writes: "server"`, granting an item (with or without instance `data`), changing an instance (`update`) or consuming an item defined `consume: "server"`, or using friends the project's `friends.player` keeps to its server | `index`, `key` (in a batch); `index`, `name` (stats) |
+| 403 | `server_only` | a player writing or deleting a name only the game's server may change, writing a stat defined `writes: "server"`, granting an item (with or without instance `data`), changing an instance (`update`) or consuming an item defined `consume: "server"`, or using friends the project's `friends.player` keeps to its server, or renaming themselves when `players.rename` is `"server"` | `index`, `key` (in a batch); `index`, `name` (stats) |
 | 403 | `key_limit`, `file_limit`, `byte_limit` | the holder is full: `key_limit` its number of data keys (a player's or one entity's, the project's shared data, or the publisher's), `file_limit` its number of files, `byte_limit` its files' bytes together; nothing was written. Delete something first | `limit` |
 | 400 | `invalid_import_source` | a legacy import's source is not 1-32 lower-case letters, digits or `-` | |
 | 400 | `invalid_legacy_id` | a legacy import's old id is not 1-128 letters, digits, `.`, `_` or `-` | |
@@ -757,6 +780,9 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 400 | `invalid_entity_name` | an entity's `name` that is not 1-64 characters of plain text | `field` |
 | 404 | `unknown_entity_type` | the type in the path is not one the project's access policy declares, or it is closed to players' clients (`player: "none"`): the same answer | |
 | 403 | `entity_limit`, `entity_total_limit` | the player has the most entities of this type (`maxPerPlayer`), or of all types together (16) | `limit`, `type` |
+| 409 | `rename_cooldown` | a player's own rename (or a server's with `charge: true`) sooner than the type's or `players`' `renameCooldown` after the last one; nothing was changed | `until` |
+| 409 | `name_in_use` | `DELETE /api/server/names` on a name its holder goes by now: only a name kept after a rename is freed there; rename the holder instead | |
+| 403 | `find_by_name_off` | `GET /api/players/by-name/:name` in a project without `players.findByName` (and `uniqueNames`) | |
 | 409 | `name_taken` | the type keeps names unique (`uniqueNames`) and another entity of its pool holds this name, or the project keeps players' names unique (`players.uniqueNames`) and another player holds this display name; compared ignoring case, look-alike forms and invisible characters; nothing was changed. Names nothing of the holder | `field` (`name` or `displayName`), `pool` |
 | 402 | `rename_item_required` | the type's `renameCost` takes `amount` of `item` from the player's own inventory, and the player has fewer; nothing was changed | `item`, `amount` |
 | 409 | `rename_cost_unavailable` | the type's `renameCost` names an item the catalog cannot take now (removed, or changed into one a rename cannot consume): the studio fixes the catalog or the policy; nothing was changed | `item` |

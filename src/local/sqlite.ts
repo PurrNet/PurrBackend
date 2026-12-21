@@ -889,6 +889,12 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX idx_name_claims_holder ON name_claims (owner_id, player_id, entity_id);
   `,
+  // Rename cooldowns (ports.ts EntityNaming.playerRename, PlayerNaming.cooldownMs): when an entity or an account was
+  // last renamed by its player (or by a server that charged them); null: never.
+  `
+  ALTER TABLE player_entities ADD COLUMN renamed_at TEXT;
+  ALTER TABLE player_accounts ADD COLUMN renamed_at TEXT;
+  `,
 ];
 
 /** `dataProjectOf` (ports.ts) in SQLite. `project:` and `imports:` are both 8 characters long; `publisher:` is 10. */

@@ -1025,6 +1025,8 @@ const HOSTED_ROUTES: [method: string, rest: string, allowed: boolean][] = [
   ["PUT", "/ban", false],
   ["GET", "/export", false],
   ["DELETE", "", false],
+  // Renaming the player who called: with players.rename "server", the studio's function decides what a rename takes.
+  ["PATCH", "", true],
 ];
 
 test("a hosted grant reaches only the routes on its list; every other one refuses it before anything is done", async () => {

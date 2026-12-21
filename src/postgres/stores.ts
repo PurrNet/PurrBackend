@@ -20,6 +20,8 @@ import {
   MAX_RECEIVED_OFFERS,
   MAX_SETTLED_OFFERS_KEPT,
   NameTakenError,
+  RenameCooldownError,
+  cooldownUntil,
   ORDER_PENDING_MS,
   PLAYER_ENTITY,
   PRIVACY_PRUNE_BATCH,
@@ -986,6 +988,11 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX name_claims_holder ON {s}.name_claims (owner_id, player_id, entity_id);
   `,
+  // Rename cooldowns (ports.ts EntityNaming.playerRename): when an entity was last renamed by its player (or by a
+  // server that charged them); null: never.
+  `
+  ALTER TABLE {s}.player_entities ADD COLUMN renamed_at TIMESTAMPTZ;
+  `,
 ];
 
 /** How long a migration waits for a table's lock before it gives up and fails the start. */
@@ -1141,8 +1148,14 @@ export async function writePrelude(client: PoolClient, schema: string, steps: Pr
   throw new Error(`purr_write_prelude answered ${JSON.stringify(outcome)}`);
 }
 
-type EntityRow = { player_id: string; entity_id: string; type: string; name: string; created_at: Date };
-const toEntityRecord = (row: EntityRow): EntityRecord => ({ entityId: row.entity_id, type: row.type, name: row.name, createdAt: iso(row.created_at) });
+type EntityRow = { player_id: string; entity_id: string; type: string; name: string; created_at: Date; renamed_at: Date | null };
+const toEntityRecord = (row: EntityRow): EntityRecord => ({
+  entityId: row.entity_id,
+  type: row.type,
+  name: row.name,
+  createdAt: iso(row.created_at),
+  ...(row.renamed_at !== null ? { renamedAt: iso(row.renamed_at) } : {}),
+});
 
 /** The key of a name's lock: claimers of one name in one pool decide one at a time. */
 const nameLock = (ownerId: string, pool: string, key: string) => `name\n${ownerId}\n${pool}\n${key}`;
@@ -1214,24 +1227,25 @@ async function renameEntity(
 ): Promise<boolean> {
   const table = `${schema}.player_entities`;
   // The row locked first: a delete of the entity waits, or has removed it already.
-  const row = await client.query(`SELECT generation FROM ${table} WHERE owner_id = $1 AND player_id = $2 AND entity_id = $3 FOR UPDATE`, [
-    ownerId,
-    playerId,
-    entityId,
-  ]);
-  const found = row.rows[0] as { generation: string } | undefined;
+  const row = await client.query(
+    `SELECT generation, renamed_at FROM ${table} WHERE owner_id = $1 AND player_id = $2 AND entity_id = $3 FOR UPDATE`,
+    [ownerId, playerId, entityId]
+  );
+  const found = row.rows[0] as { generation: string; renamed_at: Date | null } | undefined;
   // A fenced rename changes only a row of its own generation: another generation's is absent to it (`WriteFence`).
   if (!found || (fence.generation !== undefined && found.generation !== fence.generation)) return false;
+  // The player's own rename waits out the cooldown, decided under the row's lock.
+  const own = naming?.playerRename;
+  const until = own ? cooldownUntil(found.renamed_at === null ? null : iso(found.renamed_at), naming.at, own.cooldownMs) : null;
+  if (until !== null) throw new RenameCooldownError(until);
   await checkName(client, schema, ownerId, playerId, entityId, naming);
   await takeName(client, schema, ownerId, playerId, entityId, naming, fence);
   // The row becomes the renaming write's (its write id; none: it keeps the one it had).
-  await client.query(`UPDATE ${table} SET name = $1, write_id = COALESCE($2, write_id) WHERE owner_id = $3 AND player_id = $4 AND entity_id = $5`, [
-    name,
-    fence.writeId ?? null,
-    ownerId,
-    playerId,
-    entityId,
-  ]);
+  await client.query(
+    `UPDATE ${table} SET name = $1, write_id = COALESCE($2, write_id), renamed_at = COALESCE($3::timestamptz, renamed_at)
+     WHERE owner_id = $4 AND player_id = $5 AND entity_id = $6`,
+    [name, fence.writeId ?? null, own ? naming.at : null, ownerId, playerId, entityId]
+  );
   return true;
 }
 
@@ -1243,7 +1257,7 @@ export function createPostgresEntityStore(pool: Pool, schema: string): EntitySto
   if (!SCHEMA_RE.test(schema)) throw new Error(`Invalid schema name ${JSON.stringify(schema)}`);
   const table = `${schema}.player_entities`;
   const claims = `${schema}.name_claims`;
-  const columns = "player_id, entity_id, type, name, created_at";
+  const columns = "player_id, entity_id, type, name, created_at, renamed_at";
   return {
     async get(ownerId, playerId, entityId) {
       const result = await pool.query(`SELECT ${columns} FROM ${table} WHERE owner_id = $1 AND player_id = $2 AND entity_id = $3`, [
@@ -1343,6 +1357,27 @@ export function createPostgresEntityStore(pool: Pool, schema: string): EntitySto
           reservedUntil: row.reserved_until === null ? null : iso(row.reserved_until),
         })
       );
+    },
+    async nameHolder(ownerId, namePool, key, at) {
+      const result = await pool.query(
+        `SELECT c.player_id, c.entity_id, c.reserved_until, (e.entity_id IS NOT NULL) AS registered
+         FROM ${claims} c
+         LEFT JOIN ${table} e ON e.owner_id = c.owner_id AND e.player_id = c.player_id AND e.entity_id = c.entity_id
+         WHERE c.owner_id = $1 AND c.pool = $2 AND c.name_key = $3`,
+        [ownerId, namePool, key]
+      );
+      const row = result.rows[0] as { player_id: string; entity_id: string; reserved_until: Date | null; registered: boolean } | undefined;
+      if (!row) return null;
+      const reservedUntil = row.reserved_until === null ? null : iso(row.reserved_until);
+      const holds = reservedUntil !== null ? Date.parse(reservedUntil) > Date.parse(at) : row.registered;
+      return holds ? { playerId: row.player_id, entityId: row.entity_id, reservedUntil } : null;
+    },
+    async releaseReservation(ownerId, playerId, namePool, key) {
+      const result = await pool.query(
+        `DELETE FROM ${claims} WHERE owner_id = $1 AND player_id = $2 AND pool = $3 AND name_key = $4 AND reserved_until IS NOT NULL`,
+        [ownerId, playerId, namePool, key]
+      );
+      return (result.rowCount ?? 0) > 0;
     },
   };
 }

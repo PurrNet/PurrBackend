@@ -190,9 +190,11 @@ export interface AccountOperations {
   providers(): string[];
   /**
    * `admit` is asked about the proven player id before any session is made (a ban, `BanStore`); when it throws,
-   * nothing is stored and the error is the answer. `names`, when the project keeps display names unique: the claim a
-   * name would take (`PLAYER_NAME_POOL`). A sign-in never fails over a name: a name another player holds is not
-   * taken; an existing account keeps its own, a new one gets the name with a short suffix made from its id.
+   * nothing is stored and the error is the answer. `names`, the project's rules for display names: with `unique`, the
+   * claim a name would take (`PLAYER_NAME_POOL`). A sign-in never fails over a name: a name another player holds is not
+   * taken; an existing account keeps its own, a new one gets the name with a short suffix made from its id. An existing
+   * account's sign-in under another name is the player's own rename: kept to its old name when `selfRename` is false
+   * or the cooldown has not run out.
    */
   signIn(
     project: ProjectContext,
@@ -211,10 +213,21 @@ export interface AccountOperations {
   link(project: ProjectContext, playerId: string, provider: string, credentials: Record<string, unknown>): Promise<boolean | Failure>;
   unlink(project: ProjectContext, playerId: string, identityId: string): Promise<boolean | Failure>;
   /**
-   * With `names`, the account takes the name's claim in the same step as the rename (its old one released or reserved),
-   * or throws `NameTakenError` and changes nothing. A name with the same key as the account's own keeps its claim.
+   * Renames the account; false when there is none. With `names.unique`, the account takes the name's claim in the same
+   * step (its old one released or reserved), or throws `NameTakenError` and changes nothing. A name with the same key as
+   * the account's own keeps its claim. With `own` (the player's own rename, or a server's that charges), it waits out
+   * `names.cooldownMs` since the last own rename (`RenameCooldownError`) and restarts it.
    */
-  rename(project: ProjectContext, playerId: string, displayName: string, names?: PlayerNaming): Promise<void>;
+  rename(project: ProjectContext, playerId: string, displayName: string, names?: PlayerNaming, own?: boolean): Promise<boolean>;
+  /**
+   * Who holds the display name `key` at `at` (`EntityStore.nameHolder` for `PLAYER_NAME_POOL`), with the name the
+   * account goes by now; null for none. A read across one project scope's players, by one exact key.
+   */
+  nameHolder(project: ProjectContext, key: string, at: string): Promise<(NameHolder & { displayName: string }) | null>;
+  /** Frees the display name `key` when it is a reservation of the player's; false when it is not. */
+  releaseReservation(project: ProjectContext, playerId: string, key: string): Promise<boolean>;
+  /** For an export: when the player last renamed themselves (null: never) and the display names they claim or keep. */
+  nameRecord(project: ProjectContext, playerId: string): Promise<{ renamedAt: string | null; names: NameClaim[] }>;
   /** Removes the account, its credentials, every session and its name's claims. */
   deleteAccount(project: ProjectContext, playerId: string): Promise<void>;
 }
@@ -241,6 +254,8 @@ export interface EntityRecord {
   type: string;
   name: string;
   createdAt: string;
+  /** When its player last renamed it (or a server that charged them), for the rename cooldown; left out: never. */
+  renamedAt?: string;
 }
 
 export type EntityCreateResult =
@@ -266,17 +281,47 @@ export interface EntityNaming {
   at: string;
   /** How long a released name stays reserved for its player; 0: freed at once. */
   releaseAfterMs: number;
+  /**
+   * Set on a rename that is the player's own (theirs, or a server's that charges): it waits out the cooldown since
+   * the last such rename (`RenameCooldownError`), checked and recorded in the rename's own step. Left out (a server's
+   * rename): neither held to the cooldown nor restarting it. Only renames read it.
+   */
+  playerRename?: { cooldownMs: number };
 }
 
 /**
- * How a project keeps players' display names unique (the policy's `players`), for the sign-in: the claim of a name,
- * counted from `at`. The pool is always `PLAYER_NAME_POOL`; a player's claim's entity id is `PLAYER_ENTITY`.
+ * How a project keeps players' display names (the policy's `players`), for the sign-in and a rename, counted from
+ * `at`. With `unique`, names are claimed in `PLAYER_NAME_POOL`; a player's claim's entity id is `PLAYER_ENTITY`.
  */
 export interface PlayerNaming {
   /** The key of a name (`nameKey`), or null when nothing of it is left to compare. */
   keyOf(displayName: string): string | null;
+  /** Whether names are kept unique (`players.uniqueNames`). */
+  unique: boolean;
   at: string;
   releaseAfterMs: number;
+  /** Whether a player's own client and sign-in may change the name (`players.rename` "player"). */
+  selfRename: boolean;
+  /** The least time between a player's own renames (`players.renameCooldown`); 0: none. */
+  cooldownMs: number;
+}
+
+/** A rename refused in its own atomic step: the player's last own rename is less than the cooldown ago. */
+export class RenameCooldownError extends Error {
+  /** When the next rename of the player's own is allowed (ISO time). */
+  until: string;
+  constructor(until: string) {
+    super("the cooldown since the last rename has not run out; nothing was written");
+    this.name = "RenameCooldownError";
+    this.until = until;
+  }
+}
+
+/** Whether a rename at `at` waits for the last one at `renamedAt`: when it may happen, else null. */
+export function cooldownUntil(renamedAt: string | null, at: string, cooldownMs: number): string | null {
+  if (renamedAt === null || cooldownMs <= 0) return null;
+  const until = Date.parse(renamedAt) + cooldownMs;
+  return until > Date.parse(at) ? new Date(until).toISOString() : null;
 }
 
 /** A name claimed (or reserved) by one of the player's entities, for an export. */
@@ -303,8 +348,10 @@ export class NameTakenError extends Error {
  * one checks in its own atomic step that the row here still exists (`WriteFence.registered`), so nothing lands
  * under an entity that was deleted. Every method takes the owner and the root player.
  *
- * The one exception is `find`: looking an entity up by its id alone, within one owner. It is read-only, takes
- * an exact id (never a prefix or a name), and hands back only the row.
+ * The exceptions are `find`: looking an entity up by its id alone, within one owner. It is read-only, takes
+ * an exact id (never a prefix or a name), and hands back only the row. And `nameHolder`: who holds one exact name
+ * key of one pool within one owner, read-only, for a player's check of a name (answered as free or not, nothing of
+ * the holder) and a studio's server (the holder).
  */
 export interface EntityStore {
   get(ownerId: string, playerId: string, entityId: string): Promise<EntityRecord | null>;
@@ -342,6 +389,21 @@ export interface EntityStore {
   deleteAll(ownerId: string, playerId: string, deletion?: DeletionFence): Promise<void>;
   /** The names the root's entities claim or keep reserved, for an export; oldest first. */
   names(ownerId: string, playerId: string): Promise<NameClaim[]>;
+  /**
+   * Who holds the name `key` of `pool` at `at`: a registered entity's claim, or a reservation that has not run out;
+   * null for none (a stale claim holds nothing).
+   */
+  nameHolder(ownerId: string, pool: string, key: string, at: string): Promise<NameHolder | null>;
+  /** Frees the name `key` of `pool` when it is a reservation of the player's; false when it is not (in use, or none). */
+  releaseReservation(ownerId: string, playerId: string, pool: string, key: string): Promise<boolean>;
+}
+
+/** Who holds a name: a player's entity, or the player's own account (`entityId` `PLAYER_ENTITY`). */
+export interface NameHolder {
+  playerId: string;
+  entityId: string;
+  /** Set when the name is only kept for the player after a rename: until when. */
+  reservedUntil: string | null;
 }
 
 // ---------------------------------------------------------------------------

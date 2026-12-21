@@ -14,7 +14,7 @@ import {
   createSqliteStatsStore,
 } from "../src/local/stores.ts";
 import { cleanName, nameKey } from "../src/names.ts";
-import { validatePolicy } from "../src/policy.ts";
+import { DEFAULT_POLICY, validatePolicy } from "../src/policy.ts";
 import type { IdentityService, KeyType, Resolved } from "../src/ports.ts";
 
 // Unique names: an entity type may keep its names unique in a project scope (or share one pool with other types),
@@ -265,4 +265,83 @@ test("the policy schema declares every naming field, and the validator keeps the
   ]) {
     assert.equal(validatePolicy({ ...base, entities: [{ ...PETS, ...bad }] }).ok, false, JSON.stringify(bad));
   }
+});
+
+test("renameCooldown spaces a player's own renames of an entity; a server's is free of it unless it charges", async () => {
+  const env = setup();
+  await declare(env, [{ ...PETS, renameCooldown: 3600 }]);
+  const id = (await make(env, "pets", "Rex")).body.id as string;
+  assert.equal((await rename(env, "pets", id, "Max")).status, 200, "creating one starts no cooldown");
+  const waiting = await rename(env, "pets", id, "Bo");
+  assert.deepEqual([waiting.status, waiting.body.code, waiting.body.until], [409, "rename_cooldown", "2026-12-21T13:00:00.000Z"]);
+  assert.equal((await call(env.app, "GET", `/api/player/entities/pets/${id}`, "pk_a", alice)).body.name, "Max");
+
+  const path = `${SERVER_ALICE}/entities/pets/${id}`;
+  assert.equal((await call(env.app, "PATCH", path, "sk_a", { body: { name: "Bo" } })).status, 200, "a server's rename does not wait");
+  assert.equal((await call(env.app, "PATCH", path, "sk_a", { body: { name: "Cy", charge: true } })).body.code, "rename_cooldown");
+  env.advance(3600_000);
+  assert.equal((await call(env.app, "PATCH", path, "sk_a", { body: { name: "Cy", charge: true } })).status, 200);
+  assert.equal((await rename(env, "pets", id, "Dee")).body.code, "rename_cooldown", "charged: counted as the player's own");
+});
+
+test("a rename refused for its cooldown takes no rename cost", async () => {
+  const env = setup();
+  await catalog(env);
+  await declare(env, [{ ...HEROES, renameCost: { item: "rename-token", amount: 1 }, renameCooldown: 3600 }]);
+  const id = (await make(env, "heroes", "Ash")).body.id as string;
+  await call(env.app, "POST", `${SERVER_ALICE}/inventory`, "sk_a", { body: { operations: [{ op: "grant", item: "rename-token", amount: 3 }] } });
+  assert.equal((await rename(env, "heroes", id, "Bea")).status, 200);
+  assert.equal((await rename(env, "heroes", id, "Cy")).body.code, "rename_cooldown");
+  const held = (await call(env.app, "GET", "/api/player/inventory", "pk_a", alice)).body.items;
+  assert.deepEqual(held.map((s: any) => [s.item, s.count]), [["rename-token", 2]], "one token for the one rename");
+});
+
+test("a player checks an entity name before using it, in the type's pool", async () => {
+  const env = setup();
+  await declare(env, [HEROES, PETS, { name: "secrets", player: "none", maxPerPlayer: 1, uniqueNames: true }]);
+  const ash = (await make(env, "heroes", "Ash")).body.id as string;
+  const check = (query: string, who = bob) => call(env.app, "GET", `/api/player/name-check?${query}`, "pk_a", who);
+  assert.deepEqual((await check("name=ash&type=heroes")).body, { name: "ash", unique: true, available: false });
+  assert.deepEqual((await check("name=Bea&type=heroes")).body, { name: "Bea", unique: true, available: true });
+  assert.deepEqual((await check("name=Ash&type=pets")).body, { name: "Ash", unique: false, available: true });
+  assert.deepEqual((await check(`name=ASH&type=heroes&entityId=${ash}`, alice)).body.available, true, "the entity's own name");
+  assert.deepEqual((await check("name=ASH&type=heroes", alice)).body.available, false, "another of the player's entities holds it");
+  assert.equal((await check("name=Ash&type=nope")).body.code, "unknown_entity_type");
+  assert.equal((await check("name=Ash&type=secrets")).body.code, "unknown_entity_type", "a type closed to players is absent");
+  assert.equal((await check("name=&type=heroes")).body.code, "invalid_entity_name");
+});
+
+test("a studio's server sees who holds an entity name and frees a reservation, never a name in use", async () => {
+  const env = setup();
+  await declare(env, [{ ...HEROES, releaseAfter: 3600 }]);
+  const id = (await make(env, "heroes", "Ash")).body.id as string;
+  await rename(env, "heroes", id, "Bea");
+  const held = await call(env.app, "GET", "/api/server/names?name=ASH&type=heroes", "sk_a");
+  assert.deepEqual(held.body, { pool: "type:heroes", holder: { playerId: ALICE, entityId: id, reservedUntil: "2026-12-21T13:00:00.000Z" } });
+  assert.equal((await call(env.app, "DELETE", "/api/server/names?name=Bea&type=heroes", "sk_a")).body.code, "name_in_use");
+  assert.equal((await call(env.app, "DELETE", "/api/server/names?name=Ash&type=heroes", "sk_a")).status, 200);
+  assert.equal((await make(env, "heroes", "Ash", bob)).status, 200, "freed for anyone");
+  assert.equal((await call(env.app, "GET", "/api/server/names?name=Ash&type=nope", "sk_a")).body.code, "unknown_entity_type");
+  assert.deepEqual((await call(env.app, "GET", "/api/server/names?name=Ash&type=heroes", "sk_b")).body.code !== undefined, true, "another project's key");
+});
+
+test("renameCooldown is a whole number of seconds up to a year, on any type", () => {
+  const ok = (type: Record<string, unknown>) => validatePolicy({ ...DEFAULT_POLICY, entities: [{ ...PETS, ...type }] }).ok;
+  assert.equal(ok({ renameCooldown: 1 }), true);
+  assert.equal(ok({ renameCooldown: 365 * 86400 }), true);
+  for (const renameCooldown of [0, 366 * 86400, 2.5, "60"]) assert.equal(ok({ renameCooldown }), false, String(renameCooldown));
+});
+
+test("an export shows when the player last renamed each entity, never a server's free rename", async () => {
+  const env = setup();
+  await declare(env, [{ ...PETS, renameCooldown: 60 }]);
+  const rex = (await make(env, "pets", "Rex")).body.id as string;
+  const max = (await make(env, "pets", "Max")).body.id as string;
+  await rename(env, "pets", rex, "Rexy");
+  await call(env.app, "PATCH", `${SERVER_ALICE}/entities/pets/${max}`, "sk_a", { body: { name: "Maxi" } });
+  const exported = (await call(env.app, "GET", "/api/player/export", "pk_a", alice)).body.entities;
+  const of = (id: string) => exported.find((e: any) => e.entityId === id);
+  assert.equal(of(rex).renamedAt, "2026-12-21T12:00:00.000Z");
+  assert.equal(of(max).renamedAt, undefined);
+  assert.equal((await call(env.app, "GET", `/api/player/entities/pets/${rex}`, "pk_a", alice)).body.renamedAt, undefined, "not part of the entity's answer");
 });

@@ -55,7 +55,7 @@ import type {
   WriteFence,
 } from "./ports.ts";
 import { DatabaseBusyError, DeletionFencedError, EntityGoneError, FencedError, filePath, isFailure, MAX_INVENTORY_HISTORY, MAX_RANKED_PLAYERS, PLAYER_ENTITY, SEASON_CLAIM_DAYS } from "./ports.ts";
-import { NameTakenError, type EntityNaming, type PlayerNaming } from "./ports.ts";
+import { NameTakenError, RenameCooldownError, type EntityNaming, type NameHolder, type PlayerNaming } from "./ports.ts";
 import { dataProjectOf, dataRowBytes, fileProjectOf, ProjectDataLimitError, type ProjectDataLimits } from "./ports.ts";
 import {
   createMemoryConfigLog,
@@ -378,6 +378,11 @@ export interface Limits {
    * code is 50 random bits, so this is what keeps guessing codes from ever finding anyone by chance.
    */
   friendCodeLookupsPerMinute: number;
+  /**
+   * Name checks and lookups by name (`GET /api/player/name-check`, `GET /api/players/by-name/<name>`) per minute, per
+   * player, on top of their budget: what keeps a player from walking the names a game's players hold.
+   */
+  nameLookupsPerMinute: number;
   /** Trade offers made, accepted, cancelled or declined per minute, per player, on top of their budget. */
   tradeWritesPerMinute: number;
   /** Purchases a player redeems, starts or finishes per minute, on top of their budget. */
@@ -451,6 +456,7 @@ export const DEFAULT_LIMITS: Limits = {
   friendRequestsToOnePlayerPerHour: 5,
   entityLookupsPerMinute: 60,
   friendCodeLookupsPerMinute: 20,
+  nameLookupsPerMinute: 30,
   tradeWritesPerMinute: 20,
   purchasesPerMinute: 10,
   functionChecksPerMinute: 10,
@@ -827,14 +833,17 @@ type ServerPlayerRoute =
   | "ban"
   | "export"
   | "account"
+  | "name"
   | "other";
 
 /**
  * The routes a hosted function's grant may use: the player's own data, files, stats and
- * inventory, what the samples need. Imports, refunds and purchases, trades, friends, entities and the rest are refused
- * until each is decided; phase 1 grants (a studio's own endpoint) are not limited by this list.
+ * inventory, what the samples need, and renaming the player who called (decided 2026-12-21: with `players.rename`
+ * "server" the studio's function decides what a rename takes, and a grant acts for the caller alone). Imports, refunds
+ * and purchases, trades, friends, entities and the rest are refused until each is decided; phase 1 grants (a studio's own
+ * endpoint) are not limited by this list.
  */
-const HOSTED_GRANT_ROUTES: ReadonlySet<ServerPlayerRoute> = new Set<ServerPlayerRoute>(["data", "files", "stats", "inventory"]);
+const HOSTED_GRANT_ROUTES: ReadonlySet<ServerPlayerRoute> = new Set<ServerPlayerRoute>(["data", "files", "stats", "inventory", "name"]);
 
 /** The route of `/api/server/players/<id>/<rest>` for the routes `route` answers there itself; anything else is "other". */
 function playerRouteOf(rest: string[]): ServerPlayerRoute {
@@ -2915,11 +2924,53 @@ export function createApp(deps: AppDeps): App {
     return { pool: namePoolOf(type), key: nameKey(name), at: at.toISOString(), releaseAfterMs: (type.releaseAfter ?? 0) * 1000 };
   }
 
-  /** How the project keeps players' display names unique (the policy's `players`), or undefined: names may repeat. */
-  async function playerNamingOf(ownerId: string): Promise<PlayerNaming | undefined> {
+  /** How the project keeps players' display names (the policy's `players`), now. */
+  async function playerNamingOf(ownerId: string): Promise<PlayerNaming> {
     const players = (await policyOf(ownerId)).policy.players;
-    if (!players?.uniqueNames) return undefined;
-    return { keyOf: (name) => nameKey(name) || null, at: now().toISOString(), releaseAfterMs: (players.releaseAfter ?? 0) * 1000 };
+    return {
+      keyOf: (name) => nameKey(name) || null,
+      unique: players?.uniqueNames === true,
+      at: now().toISOString(),
+      releaseAfterMs: (players?.releaseAfter ?? 0) * 1000,
+      selfRename: players?.rename !== "server",
+      cooldownMs: (players?.renameCooldown ?? 0) * 1000,
+    };
+  }
+
+  /** The refusal of a rename sooner than the cooldown allows: when the next one may happen, nothing else. */
+  function renameCooldown(err: RenameCooldownError, what: string): HttpError {
+    return new HttpError(409, `${what} was renamed less than the rename cooldown ago: the next rename is allowed at ${err.until}; nothing was changed`, {
+      code: "rename_cooldown",
+      until: err.until,
+    });
+  }
+
+  /**
+   * Renames a player's account (their own rename, or a server's), its name claimed in the same step when names are
+   * unique; `own` holds it to the cooldown and restarts it. False when there is no such account.
+   */
+  async function renamePlayer(project: ProjectContext, playerId: string, value: unknown, own: boolean): Promise<string | null> {
+    if (!identity.accounts) throw new HttpError(501, "Account changes are made at the PurrNet website", { code: "managed_by_website" });
+    const displayName = cleanDisplayName(value);
+    const names = await playerNamingOf(project.ownerId);
+    if (names.unique && names.keyOf(displayName) === null) {
+      throw new HttpError(400, "displayName must have something to show: it is only invisible characters", {
+        code: "invalid_display_name",
+        field: "displayName",
+      });
+    }
+    try {
+      return (await identity.accounts.rename(project, playerId, displayName, names, own)) ? displayName : null;
+    } catch (err) {
+      if (err instanceof RenameCooldownError) throw renameCooldown(err, "This player");
+      if (!(err instanceof NameTakenError)) throw err;
+      // The caller's own input and the pool; nothing of who holds it.
+      throw new HttpError(409, "This name is taken in this game: displayName must be one no other player holds; nothing was changed", {
+        code: "name_taken",
+        field: "displayName",
+        pool: PLAYER_NAME_POOL,
+      });
+    }
   }
 
   /** The refusal of a name another entity of the pool holds: the caller's own input and the pool, nothing of the holder. */
@@ -2942,8 +2993,13 @@ export function createApp(deps: AppDeps): App {
     const { project, playerId } = subject;
     const owner = project.ownerId;
     const cost = paid ? type.renameCost : undefined;
+    // A paid rename is the player's own: it waits out the type's cooldown and restarts it, in the rename's own step.
+    const naming = (at: Date): EntityNaming => {
+      const given = namingOf(type, name, at);
+      return paid ? { ...given, playerRename: { cooldownMs: (type.renameCooldown ?? 0) * 1000 } } : given;
+    };
     try {
-      if (!cost) return await registryOf().rename(owner, playerId, entityId, name, undefined, namingOf(type, name, now()));
+      if (!cost) return await registryOf().rename(owner, playerId, entityId, name, undefined, naming(now()));
       const unavailable = () =>
         new HttpError(409, `Renaming ${type.name} costs "${cost.item}", which the item catalog cannot take now (missing, or not a plain item kept per player); nothing was changed`, {
           code: "rename_cost_unavailable",
@@ -2959,7 +3015,7 @@ export function createApp(deps: AppDeps): App {
           at: at.toISOString(),
           definitions: stored,
           actor: subject.actor === "server" ? "server" : "player",
-          rename: { entityId, name, naming: namingOf(type, name, at) },
+          rename: { entityId, name, naming: naming(at) },
         });
         if (result.ok) {
           // The player's own inventory changed, as any consume of it says.
@@ -2981,6 +3037,7 @@ export function createApp(deps: AppDeps): App {
       throw new HttpError(409, "The item catalog changed while this was written; nothing was changed: send it again", { code: "definitions_changed" });
     } catch (err) {
       if (err instanceof NameTakenError) throw nameTaken(type);
+      if (err instanceof RenameCooldownError) throw renameCooldown(err, "This entity");
       if (err instanceof EntityGoneError) return false;
       throw err;
     }
@@ -3918,7 +3975,9 @@ export function createApp(deps: AppDeps): App {
         const type = record ? types.find((t) => t.name === record.type) : undefined;
         if (!type || type.player === "none") continue;
       }
-      const described = record ? { type: record.type, name: record.name, createdAt: record.createdAt } : {};
+      const described = record
+        ? { type: record.type, name: record.name, createdAt: record.createdAt, ...(record.renamedAt ? { renamedAt: record.renamedAt } : {}) }
+        : {};
       exported.push({ entityId: entity, ...described, ...(await held(entity)) });
     }
     const leaderboardName = await statsStore.getDisplayName(project.ownerId, playerId);
@@ -3940,7 +3999,10 @@ export function createApp(deps: AppDeps): App {
     // Every payment order of theirs, newest first: what they bought, where, what it granted and what a refund left owed.
     const orders = (await inventory.orders(project.ownerId, playerId, { at })).map(orderResponse);
     // The names their entities hold in pools of unique names, and old names still kept for them after a rename.
-    const entityNames = entities ? await entities.names(project.ownerId, playerId) : [];
+    // Entities' names apart from the player's own: on a backend whose sign-in shares the stores' database both are in one
+    // table, and the account's come from the sign-in either way.
+    const entityNames = (entities ? await entities.names(project.ownerId, playerId) : []).filter((n) => n.pool !== PLAYER_NAME_POOL);
+    const accountNames = identity.accounts ? await identity.accounts.nameRecord(project, playerId) : null;
 
     // What the log holds about this player is part of what is held about them.
     const subjectHash = privacySubject(project.ownerId, playerId);
@@ -3967,7 +4029,14 @@ export function createApp(deps: AppDeps): App {
         exportedAt: exportedAt.toISOString(),
         projectId: project.projectId,
         scope: project.scope,
-        player: { playerId, ...profile },
+        // With the backend's own sign-in: when the player last renamed themselves, and the display names they claim or
+        // keep (`nameClaims`, as `entityNames`), each there only when there is one.
+        player: {
+          playerId,
+          ...profile,
+          ...(accountNames?.renamedAt ? { renamedAt: accountNames.renamedAt } : {}),
+          ...(accountNames && accountNames.names.length > 0 ? { nameClaims: accountNames.names } : {}),
+        },
         data: own.data,
         files: own.files,
         stats: own.stats,
@@ -4247,25 +4316,13 @@ export function createApp(deps: AppDeps): App {
       if (!identity.accounts) throw new HttpError(501, "Account changes are made at the PurrNet website", { code: "managed_by_website" });
       const body = await readJsonObject(request, limits.maxJsonBodyBytes);
       onlyFields(body, ["displayName"]);
-      const displayName = cleanDisplayName(body.displayName);
-      const names = await playerNamingOf(project.ownerId);
-      if (names && names.keyOf(displayName) === null) {
-        throw new HttpError(400, "displayName must have something to show: it is only invisible characters", {
-          code: "invalid_display_name",
-          field: "displayName",
+      if (!(await playerNamingOf(project.ownerId)).selfRename) {
+        throw new HttpError(403, 'In this game only the game\'s server renames a player (the access policy\'s players.rename is "server")', {
+          code: "server_only",
         });
       }
-      try {
-        await identity.accounts.rename(project, player.playerId, displayName, names);
-      } catch (err) {
-        if (!(err instanceof NameTakenError)) throw err;
-        // The caller's own input and the pool; nothing of who holds it.
-        throw new HttpError(409, "This name is taken in this game: displayName must be one no other player holds; nothing was changed", {
-          code: "name_taken",
-          field: "displayName",
-          pool: PLAYER_NAME_POOL,
-        });
-      }
+      const displayName = await renamePlayer(project, player.playerId, body.displayName, true);
+      if (displayName === null) throw new HttpError(404, "There is no such account", { code: "not_found" });
       return json({ playerId: player.playerId, displayName, provider: player.provider });
     }
 
@@ -4274,6 +4331,131 @@ export function createApp(deps: AppDeps): App {
     }
 
     throw methodNotAllowed("GET", "PATCH", "DELETE");
+  }
+
+  // --- names: checks, lookups and a studio's view ----------------------------
+
+  /**
+   * The pool a name is asked about and its key: a player's display name (no `type`), or a name of an entity type the
+   * subject may know. `pool` is null when names there may repeat.
+   */
+  async function namePoolFor(subject: Subject, value: unknown, typeName: string | null): Promise<{ pool: string | null; key: string; name: string }> {
+    if (typeName === null) {
+      const name = cleanDisplayName(value);
+      const key = nameKey(name);
+      if (key === "") {
+        throw new HttpError(400, "displayName must have something to show: it is only invisible characters", { code: "invalid_display_name", field: "name" });
+      }
+      if (!identity.accounts) throw new HttpError(501, "Players' names are kept at the PurrNet website", { code: "managed_by_website" });
+      return { pool: (await playerNamingOf(subject.project.ownerId)).unique ? PLAYER_NAME_POOL : null, key, name };
+    }
+    const type = await entityTypeFor(subject, typeName);
+    const name = entityNameOf(value);
+    return { pool: namePoolOf(type), key: nameKey(name), name };
+  }
+
+  /** Who holds a name of a pool now, whatever pool it is. */
+  async function nameHolderOf(project: ProjectContext, pool: string, key: string, at: string): Promise<NameHolder | null> {
+    if (pool !== PLAYER_NAME_POOL) return registryOf().nameHolder(project.ownerId, pool, key, at);
+    const held = await identity.accounts!.nameHolder(project, key, at);
+    return held ? { playerId: held.playerId, entityId: held.entityId, reservedUntil: held.reservedUntil } : null;
+  }
+
+  /**
+   * `GET /api/player/name-check?name=<name>[&type=<type>[&entityId=<id>]]`: whether the player could give this name now,
+   * as a display name or to an entity of the type (`entityId`: the entity being renamed). `{ name, unique, available }`
+   * and nothing of who holds it. Spends the player's name lookups (`nameLookupsPerMinute`).
+   */
+  async function nameCheck(request: Request): Promise<Response> {
+    if (request.method !== "GET") throw methodNotAllowed("GET");
+    const { project, player } = await requirePlayer(request);
+    const query = queryOf(request, ["name", "type", "entityId"]);
+    const subject: Subject = { project, playerId: player.playerId, entityId: PLAYER_ENTITY, actor: "player" };
+    const { pool, key, name } = await namePoolFor(subject, query.get("name") ?? "", query.get("type"));
+    if (pool === null) return json({ name, unique: false, available: true });
+    await spend(`name-lookups:${project.ownerId}:${player.playerId}`, limits.nameLookupsPerMinute);
+    const at = now().toISOString();
+    const holder = await nameHolderOf(project, pool, key, at);
+    const asking = query.get("type") === null ? PLAYER_ENTITY : (query.get("entityId") ?? "");
+    // Free as a rename would find it: nobody's, the asker's own reservation, or the very holder asking.
+    const available =
+      holder === null || (holder.playerId === player.playerId && (holder.reservedUntil !== null || holder.entityId === asking));
+    return json({ name, unique: true, available });
+  }
+
+  /**
+   * `GET /api/players/by-name/<name>`: the player holding exactly this display name, `{ playerId, displayName }`, when the
+   * studio lets players find each other by name (`players.findByName`, with unique names). A name nobody holds, or one
+   * only kept for a player after a rename, finds nobody (`not_found`). Spends the player's name lookups.
+   */
+  async function findPlayerByName(request: Request, typed: string): Promise<Response> {
+    if (request.method !== "GET") throw methodNotAllowed("GET");
+    const { project, player } = await requirePlayer(request);
+    queryOf(request, []);
+    if (!identity.accounts) throw new HttpError(501, "Players' names are kept at the PurrNet website", { code: "managed_by_website" });
+    const players = (await policyOf(project.ownerId)).policy.players;
+    if (!players?.uniqueNames || !players.findByName) {
+      throw new HttpError(403, "This game does not let players find each other by name (the access policy's players.findByName): use a friend code", {
+        code: "find_by_name_off",
+      });
+    }
+    const { key } = await namePoolFor({ project, playerId: player.playerId, entityId: PLAYER_ENTITY, actor: "player" }, typed, null);
+    await spend(`name-lookups:${project.ownerId}:${player.playerId}`, limits.nameLookupsPerMinute);
+    const held = await identity.accounts.nameHolder(project, key, now().toISOString());
+    if (held === null || held.reservedUntil !== null) {
+      throw new HttpError(404, "No player in this game goes by this name", { code: "not_found" });
+    }
+    return json({ playerId: held.playerId, displayName: held.displayName });
+  }
+
+  /**
+   * `GET`, `DELETE /api/server/names?name=<name>[&type=<type>]` (secret key, never a function's grant): who holds a name,
+   * for a studio's moderation, `{ pool, holder }` (`holder.entityId` null for a player's own name); DELETE frees a name
+   * kept for a player after a rename. A name in use is freed by renaming its holder, never here (`name_in_use`).
+   */
+  async function serverNames(request: Request): Promise<Response> {
+    if (request.method !== "GET" && request.method !== "DELETE") throw methodNotAllowed("GET", "DELETE");
+    const project = await requireSecretKey(request);
+    const query = queryOf(request, ["name", "type"]);
+    const subject: Subject = { project, playerId: "", entityId: PLAYER_ENTITY, actor: "server" };
+    const typeName = query.get("type");
+    const { pool, key } = await namePoolFor(subject, query.get("name") ?? "", typeName);
+    const shownPool = pool ?? (typeName === null ? PLAYER_NAME_POOL : `type:${typeName}`);
+    const holder = pool === null ? null : await nameHolderOf(project, pool, key, now().toISOString());
+    const shown = holder && { playerId: holder.playerId, entityId: holder.entityId === PLAYER_ENTITY ? null : holder.entityId, reservedUntil: holder.reservedUntil };
+    if (request.method === "GET") return json({ pool: shownPool, holder: shown });
+
+    await readNoFields(request);
+    if (pool === null || holder === null) throw new HttpError(404, "Nobody holds this name", { code: "not_found" });
+    if (holder.reservedUntil === null) {
+      throw new HttpError(409, "This name is in use: rename its holder to free it; only a name kept after a rename is freed here", {
+        code: "name_in_use",
+      });
+    }
+    const released =
+      pool === PLAYER_NAME_POOL
+        ? await identity.accounts!.releaseReservation(project, holder.playerId, key)
+        : await registryOf().releaseReservation(project.ownerId, holder.playerId, pool, key);
+    if (!released) throw new HttpError(404, "Nobody holds this name", { code: "not_found" });
+    return json({ pool: shownPool, released: true });
+  }
+
+  /**
+   * `PATCH /api/server/players/<id>` `{ displayName, charge? }`: a server renames a player. Free of the rename cooldown
+   * unless it charges (`charge: true`: counted as the player's own rename). Unique names hold as for the player.
+   */
+  async function serverRenamePlayer(request: Request, subject: Subject & { actor: "server" }): Promise<Response> {
+    const body = await readJsonObject(request, limits.maxJsonBodyBytes);
+    onlyFields(body, ["displayName", "charge"]);
+    if (body.charge !== undefined && typeof body.charge !== "boolean") {
+      throw new HttpError(400, "charge must be true or false, or left out (a server's rename is free of the cooldown unless it is true)", {
+        code: "invalid_charge",
+        field: "charge",
+      });
+    }
+    const displayName = await renamePlayer(subject.project, subject.playerId, body.displayName, body.charge === true);
+    if (displayName === null) throw new HttpError(404, "No player with this id in this project and scope", { code: "not_found" });
+    return json({ playerId: subject.playerId, displayName });
   }
 
   // --- /api/player/data ----------------------------------------------------
@@ -13041,6 +13223,10 @@ export function createApp(deps: AppDeps): App {
     if (path === "api/lobby/auth") return auth(request, info);
     if (path === "api/lobby/auth/links") return links(request, info);
     if (path === "api/player") return account(request);
+    // Names: a player's check before giving one, finding a player by name, and a studio's server's view of who holds one.
+    if (path === "api/player/name-check") return nameCheck(request);
+    if (parts[0] === "api" && parts[1] === "players" && parts[2] === "by-name" && parts.length === 4) return findPlayerByName(request, parts[3]);
+    if (path === "api/server/names") return serverNames(request);
     if (path === "api/player/ticket") return issueTicket(request);
     if (path === "api/server/tickets/verify") return verifyTicket(request);
     if (path === "api/player/export") {
@@ -13211,11 +13397,14 @@ export function createApp(deps: AppDeps): App {
     }
     // Trusted servers: /api/server/players/<playerId>[/data|files[/<name>]]
     if (parts[0] === "api" && parts[1] === "server" && parts[2] === "players" && parts.length >= 4 && parts.length <= 6) {
-      const subject = await requireServer(request, parts[3], playerRouteOf(parts.slice(4)));
+      const renaming = parts.length === 4 && request.method === "PATCH";
+      const subject = await requireServer(request, parts[3], renaming ? "name" : playerRouteOf(parts.slice(4)));
+      // A server renaming the player: a function may, for the player who called it (`HOSTED_GRANT_ROUTES`).
+      if (renaming) return serverRenamePlayer(request, subject);
       if (parts.length === 4) {
         // A function never deletes the account of the player who called it: that stays with the player and the studio.
         refuseGrant(request);
-        if (request.method !== "DELETE") throw methodNotAllowed("DELETE");
+        if (request.method !== "DELETE") throw methodNotAllowed("PATCH", "DELETE");
         // The studio erasing a player: everything, and the account with it.
         return deletePlayer(request, subject);
       }

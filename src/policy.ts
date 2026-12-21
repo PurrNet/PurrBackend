@@ -76,6 +76,8 @@ export interface EntityType {
   renameCost?: RenameCost;
   /** With `uniqueNames`: seconds a renamed entity's old name stays its player's alone. Left out: freed at once. */
   releaseAfter?: number;
+  /** The least seconds between a player's own renames of one entity. Left out: none. */
+  renameCooldown?: number;
   description?: string;
 }
 
@@ -95,6 +97,8 @@ export function namePoolOf(type: EntityType): string | null {
 export const ITEM_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** The longest `releaseAfter`: 90 days. */
 export const MAX_RELEASE_AFTER = 90 * 24 * 60 * 60;
+/** The longest `renameCooldown`: 365 days. */
+export const MAX_RENAME_COOLDOWN = 365 * 24 * 60 * 60;
 
 export interface AccessPolicy {
   version: 1;
@@ -108,12 +112,21 @@ export interface AccessPolicy {
   players?: PlayersSection;
 }
 
-/** How players' display names are kept: unique in their own pool (`PLAYER_NAME_POOL`), never shared with entities. */
+/**
+ * How players' display names are kept: unique in their own pool (`PLAYER_NAME_POOL`), never shared with entities. A
+ * player and their characters are different things: no setting puts their names in one pool.
+ */
 export interface PlayersSection {
   /** Stored only when true. */
   uniqueNames?: boolean;
   /** With `uniqueNames`: seconds an old name stays its player's alone after a rename. */
   releaseAfter?: number;
+  /** "server": only the game's server renames a player. "player", or left out: players rename themselves. */
+  rename?: "player" | "server";
+  /** The least seconds between a player's own renames. Left out: none. */
+  renameCooldown?: number;
+  /** With `uniqueNames`: players may find each other by exact name. Stored only when true. */
+  findByName?: boolean;
 }
 
 /**
@@ -384,6 +397,13 @@ export const POLICY_SCHEMA = {
             minimum: 1,
             maximum: MAX_RELEASE_AFTER,
           },
+          renameCooldown: {
+            type: "integer",
+            title: "Rename cooldown (seconds)",
+            description: `The least time between a player's own renames of one entity of this type, from 1 to ${MAX_RENAME_COOLDOWN} (365 days): a rename sooner is refused with rename_cooldown, saying when the next one is allowed. Naming it when it is created starts no cooldown. A rename by your game's server does not wait and does not restart it, unless it asks to charge the player. Left out: renames may follow each other at once.`,
+            minimum: 1,
+            maximum: MAX_RENAME_COOLDOWN,
+          },
           description: {
             type: "string",
             title: "Description",
@@ -397,7 +417,7 @@ export const POLICY_SCHEMA = {
       type: "object",
       title: "Player names",
       description:
-        "How players' own display names are kept. Only on a backend with its own sign-in (standalone): with PurrNet sign-in, names are the PurrNet website's. Leave the section out for names that may repeat.",
+        "How players' own display names are kept. Only on a backend with its own sign-in (standalone): with PurrNet sign-in, names are the PurrNet website's. Player names are never in one pool with entity names: a player and their characters are different things. In a game where players play characters, the character's name is usually the one others see, and the player's name can stay a plain label. Leave the section out for names that may repeat and that players change themselves.",
       additionalProperties: false,
       properties: {
         uniqueNames: {
@@ -413,6 +433,28 @@ export const POLICY_SCHEMA = {
           description: `With "Unique names" only: how long a player's old name stays theirs alone after a rename; then anyone may take it. From 1 to ${MAX_RELEASE_AFTER} (90 days). Deleting the account frees it at once. Left out: an old name is free the moment it is renamed.`,
           minimum: 1,
           maximum: MAX_RELEASE_AFTER,
+        },
+        rename: {
+          type: "string",
+          title: "Who renames a player",
+          description:
+            "\"player\" (the default): players change their own name, from the game or by signing in under a new one. \"server\": only your game's server or functions rename a player (PATCH /api/server/players/<id>), so your code decides what a rename costs or whether a name is allowed; a player's own rename is refused with server_only, and a sign-in under another name keeps the one they have.",
+          enum: ["player", "server"],
+          default: "player",
+        },
+        renameCooldown: {
+          type: "integer",
+          title: "Rename cooldown (seconds)",
+          description: `The least time between a player's own renames, from 1 to ${MAX_RENAME_COOLDOWN} (365 days): a rename sooner is refused with rename_cooldown, saying when the next one is allowed, and a sign-in under another name keeps the old one. The name a new account starts with starts no cooldown. A rename by your game's server does not wait and does not restart it, unless it asks to charge the player. Left out: renames may follow each other at once.`,
+          minimum: 1,
+          maximum: MAX_RENAME_COOLDOWN,
+        },
+        findByName: {
+          type: "boolean",
+          title: "Find players by name",
+          description:
+            "With \"Unique names\" only. true: a signed-in player can find another by their exact name (GET /api/players/by-name/<name>, compared like unique names) and get their player id, to add them as a friend or invite them. Anyone who can guess a name then learns that the player exists. false (the default): players find each other only by friend code.",
+          default: false,
         },
       },
     },
@@ -520,7 +562,7 @@ export function validatePolicy(input: unknown): PolicyValidation {
     value.slice(0, MAX_ENTITY_TYPES).forEach((type, i) => {
       const at = `${path}/${i}`;
       if (!isObject(type)) return problem(at, `Must be an object with "name", "player" and "maxPerPlayer".`);
-      unknownFields(type, ["name", "player", "maxPerPlayer", "public", "uniqueNames", "nameGroup", "renameCost", "releaseAfter", "description"], at);
+      unknownFields(type, ["name", "player", "maxPerPlayer", "public", "uniqueNames", "nameGroup", "renameCost", "releaseAfter", "renameCooldown", "description"], at);
       const name = type.name;
       if (typeof name !== "string" || !ENTITY_TYPE_RE.test(name)) {
         problem(`${at}/name`, "Must be 1-32 lowercase letters, digits or -, starting with a letter.");
@@ -580,6 +622,8 @@ export function validatePolicy(input: unknown): PolicyValidation {
           built.releaseAfter = after;
         }
       }
+      const cooldown = renameCooldownOf(type.renameCooldown, `${at}/renameCooldown`);
+      if (cooldown !== undefined) built.renameCooldown = cooldown;
       if (type.description !== undefined) {
         if (typeof type.description !== "string" || type.description.length > MAX_DESCRIPTION) {
           problem(`${at}/description`, `Must be text of at most ${MAX_DESCRIPTION} characters.`);
@@ -593,16 +637,41 @@ export function validatePolicy(input: unknown): PolicyValidation {
   }
 
   if (!isObject(input)) return { ok: false, problems: [{ path: "", message: `Must be an object with "version", "data" and "files".` }] };
+  /** A `renameCooldown`: whole seconds from 1 to a year, or undefined when left out (or refused, with its problem). */
+  function renameCooldownOf(value: unknown, at: string): number | undefined {
+    if (value === undefined) return undefined;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_RENAME_COOLDOWN) {
+      problem(at, `Must be a whole number of seconds from 1 to ${MAX_RENAME_COOLDOWN} (365 days), or left out for none.`);
+      return undefined;
+    }
+    return value;
+  }
+
   function playersSection(value: unknown, at: string): PlayersSection {
     const built: PlayersSection = {};
     if (!isObject(value)) {
       problem(at, 'Must be an object, e.g. { "uniqueNames": true }.');
       return built;
     }
-    unknownFields(value, ["uniqueNames", "releaseAfter"], at);
+    unknownFields(value, ["uniqueNames", "releaseAfter", "rename", "renameCooldown", "findByName"], at);
     if (value.uniqueNames !== undefined) {
       if (typeof value.uniqueNames !== "boolean") problem(`${at}/uniqueNames`, "Must be true or false, or left out for false.");
       else if (value.uniqueNames) built.uniqueNames = true;
+    }
+    if (value.rename !== undefined) {
+      if (value.rename !== "player" && value.rename !== "server") problem(`${at}/rename`, 'Must be "player" or "server", or left out for "player".');
+      else built.rename = value.rename;
+    }
+    const cooldown = renameCooldownOf(value.renameCooldown, `${at}/renameCooldown`);
+    if (cooldown !== undefined) built.renameCooldown = cooldown;
+    if (value.findByName !== undefined) {
+      if (typeof value.findByName !== "boolean") {
+        problem(`${at}/findByName`, "Must be true or false, or left out for false.");
+      } else if (value.findByName && value.uniqueNames !== true) {
+        problem(`${at}/findByName`, 'Only with "uniqueNames": true: a name finds one player only when no two hold it.');
+      } else if (value.findByName) {
+        built.findByName = true;
+      }
     }
     if (value.releaseAfter !== undefined) {
       const after = value.releaseAfter;

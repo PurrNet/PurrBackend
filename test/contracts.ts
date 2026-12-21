@@ -2696,6 +2696,52 @@ export function entityStoreContract(name: string, create: () => Promise<EntitySt
     assert.equal((await store.create(OWNER, "q", entity(2, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
   });
 
+  test(`${name}: a player's own rename waits out the cooldown, checked and recorded in its step; a server's neither waits nor restarts it`, async () => {
+    const store = await create();
+    const hour = 3_600_000;
+    const later = (ms: number) => new Date(Date.parse(AT) + ms).toISOString();
+    const own = (key: string, at: string) => ({ ...naming(key, null, at), playerRename: { cooldownMs: hour } });
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash", null) });
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Bea", {}, own("bea", AT)), true, "creating one starts no cooldown");
+    const refused = await store.rename(OWNER, "p", entityId(1), "Cy", {}, own("cy", later(60_000))).then(
+      () => null,
+      (err: unknown) => err
+    );
+    assert.ok(refused instanceof Error && refused.name === "RenameCooldownError", String(refused));
+    assert.equal((refused as Error & { until: string }).until, later(hour));
+    assert.equal((await store.get(OWNER, "p", entityId(1)))?.name, "Bea", "nothing changed");
+    // A server's rename: neither held to the cooldown nor restarting it.
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Dee", {}, naming("dee", null, later(120_000))), true);
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Eve", {}, own("eve", later(hour))), true, "the cooldown counts from the player's own rename");
+    // No cooldown set: a player's rename is still recorded, and nothing waits.
+    const free = (key: string, at: string) => ({ ...naming(key, null, at), playerRename: { cooldownMs: 0 } });
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Fay", {}, free("fay", later(hour + 1))), true);
+    assert.equal(await store.rename(OWNER, "p", entityId(1), "Gil", {}, free("gil", later(hour + 2))), true);
+  });
+
+  test(`${name}: who holds a name: a live claim or a reservation still running, never a stale one; only a reservation can be freed`, async () => {
+    const store = await create();
+    const hour = 3_600_000;
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    assert.deepEqual(await store.nameHolder(OWNER, "type:characters", "ash", AT), { playerId: "p", entityId: entityId(1), reservedUntil: null });
+    assert.equal(await store.nameHolder(OWNER, "type:characters", "bea", AT), null);
+    assert.equal(await store.nameHolder(OWNER, "type:pets", "ash", AT), null, "another pool");
+    assert.equal(await store.releaseReservation(OWNER, "p", "type:characters", "ash"), false, "a name in use is never freed this way");
+
+    await store.rename(OWNER, "p", entityId(1), "Bea", {}, naming("bea", "type:characters", AT, hour));
+    assert.deepEqual(await store.nameHolder(OWNER, "type:characters", "ash", AT), { playerId: "p", entityId: entityId(1), reservedUntil: "2026-12-21T13:00:00.000Z" });
+    assert.equal(await store.nameHolder(OWNER, "type:characters", "ash", "2026-12-21T13:00:00.001Z"), null, "run out");
+    assert.equal(await store.releaseReservation(OWNER, "q", "type:characters", "ash"), false, "only its own player's reservation");
+    assert.equal(await store.releaseReservation(OWNER, "p", "type:characters", "ash"), true);
+    assert.equal(await store.nameHolder(OWNER, "type:characters", "ash", AT), null);
+    assert.equal((await store.create(OWNER, "q", entity(2, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true, "free for anyone");
+    assert.equal(await store.releaseReservation(OWNER, "p", "type:characters", "nobody"), false);
+
+    // A claim whose entity is gone holds nothing.
+    await store.delete(OWNER, "q", entityId(2));
+    assert.equal(await store.nameHolder(OWNER, "type:characters", "ash", AT), null);
+  });
+
   test(`${name}: a claim whose entity is gone, or a late create's, never holds a name`, async () => {
     const store = await create();
     await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash"), generation: "", writeId: "w1" });
