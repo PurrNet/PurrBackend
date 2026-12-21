@@ -2684,6 +2684,18 @@ export function entityStoreContract(name: string, create: () => Promise<EntitySt
     assert.equal((await store.create(OWNER, "q", entity(4, "characters", "Bea"), { ...room, naming: naming("bea", "type:characters", "2026-12-21T13:00:00.000Z") })).ok, true, "run out");
   });
 
+  test(`${name}: renaming again and again keeps only the latest old name reserved: an entity never squats a trail of names`, async () => {
+    const store = await create();
+    const hour = 3_600_000;
+    await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash") });
+    for (const next of ["bea", "cy", "dee"]) {
+      assert.equal(await store.rename(OWNER, "p", entityId(1), next, {}, naming(next, "type:characters", AT, hour)), true);
+    }
+    const held = await store.names(OWNER, "p");
+    assert.deepEqual(held.map((n) => [n.key, n.reservedUntil]).sort(), [["cy", "2026-12-21T13:00:00.000Z"], ["dee", null]]);
+    assert.equal((await store.create(OWNER, "q", entity(2, "characters", "Ash"), { ...room, naming: naming("ash") })).ok, true);
+  });
+
   test(`${name}: a claim whose entity is gone, or a late create's, never holds a name`, async () => {
     const store = await create();
     await store.create(OWNER, "p", entity(1, "characters", "Ash"), { ...room, naming: naming("ash"), generation: "", writeId: "w1" });

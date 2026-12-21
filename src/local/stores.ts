@@ -190,6 +190,8 @@ function sqliteNaming(db: DatabaseSync) {
   const reserveHeld = db.prepare(
     "UPDATE name_claims SET reserved_until = ? WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL"
   );
+  // One reservation per entity at most: renaming again and again never squats a trail of old names.
+  const dropReserved = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NOT NULL");
   const insertClaim = db.prepare(
     "INSERT INTO name_claims (owner_id, pool, name_key, player_id, entity_id, claimed_at, reserved_until, generation, write_id) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)"
   );
@@ -211,8 +213,12 @@ function sqliteNaming(db: DatabaseSync) {
     if (!naming) return;
     if (naming.pool !== null) removeClaim.run(ownerId, naming.pool, naming.key);
     const until = reservedUntilOf(naming.at, naming.releaseAfterMs);
-    if (until === null) releaseHeld.run(ownerId, playerId, entityId);
-    else reserveHeld.run(until, ownerId, playerId, entityId);
+    if (until === null) {
+      releaseHeld.run(ownerId, playerId, entityId);
+    } else {
+      dropReserved.run(ownerId, playerId, entityId);
+      reserveHeld.run(until, ownerId, playerId, entityId);
+    }
     if (naming.pool !== null) {
       insertClaim.run(ownerId, naming.pool, naming.key, playerId, entityId, naming.at, fence.generation ?? "", fence.writeId ?? "");
     }
@@ -360,7 +366,9 @@ export function createMemoryEntityStore(): MemoryEntityStore {
     const same = (c: Claim) => c.ownerId === ownerId && c.pool === naming.pool && c.key === naming.key;
     claims = claims.flatMap((c): Claim[] => {
       if (same(c)) return [];
-      if (c.ownerId !== ownerId || c.playerId !== playerId || c.entityId !== entityId || c.reservedUntil !== null) return [c];
+      if (c.ownerId !== ownerId || c.playerId !== playerId || c.entityId !== entityId) return [c];
+      // One reservation per entity at most: a new one replaces the last.
+      if (c.reservedUntil !== null) return until === null ? [c] : [];
       return until === null ? [] : [{ ...c, reservedUntil: until }];
     });
     if (naming.pool !== null) {

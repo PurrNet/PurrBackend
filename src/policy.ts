@@ -104,7 +104,23 @@ export interface AccessPolicy {
   friends?: FriendsSection;
   /** Left out: `DEFAULT_ENTITIES`. Empty: the project has no entity types. */
   entities?: EntityType[];
+  /** Players' own display names (standalone sign-in only). Left out: names may repeat. */
+  players?: PlayersSection;
 }
+
+/** How players' display names are kept: unique in their own pool (`PLAYER_NAME_POOL`), never shared with entities. */
+export interface PlayersSection {
+  /** Stored only when true. */
+  uniqueNames?: boolean;
+  /** With `uniqueNames`: seconds an old name stays its player's alone after a rename. */
+  releaseAfter?: number;
+}
+
+/**
+ * The pool players' display names are claimed in. Their own: an account's name lives with the sign-in, which on a
+ * PostgreSQL deployment is not the entities' database, so the two could not be checked in one step.
+ */
+export const PLAYER_NAME_POOL = "players";
 
 /** The most entity types a project may declare. */
 export const MAX_ENTITY_TYPES = 8;
@@ -377,6 +393,29 @@ export const POLICY_SCHEMA = {
         },
       },
     },
+    players: {
+      type: "object",
+      title: "Player names",
+      description:
+        "How players' own display names are kept. Only on a backend with its own sign-in (standalone): with PurrNet sign-in, names are the PurrNet website's. Leave the section out for names that may repeat.",
+      additionalProperties: false,
+      properties: {
+        uniqueNames: {
+          type: "boolean",
+          title: "Unique names",
+          description:
+            "true: no two players of this project and scope hold the same display name. Names are compared ignoring case, look-alike forms (full-width letters) and invisible characters; each keeps the spelling its player typed. A rename to a taken name is refused with name_taken. A sign-in never fails over a name: a new account whose name is taken gets it with a short suffix (\"Ash #1f3a\"), an existing one keeps its own. Renaming frees the old name at once (or after \"Release after\"), and so does deleting the account. Turning it on keeps the duplicates there are; only names given from then on are checked. false (the default): names may repeat.",
+          default: false,
+        },
+        releaseAfter: {
+          type: "integer",
+          title: "Release after (seconds)",
+          description: `With "Unique names" only: how long a player's old name stays theirs alone after a rename; then anyone may take it. From 1 to ${MAX_RELEASE_AFTER} (90 days). Deleting the account frees it at once. Left out: an old name is free the moment it is renamed.`,
+          minimum: 1,
+          maximum: MAX_RELEASE_AFTER,
+        },
+      },
+    },
   },
   examples: [DEFAULT_POLICY],
 } as const;
@@ -554,11 +593,36 @@ export function validatePolicy(input: unknown): PolicyValidation {
   }
 
   if (!isObject(input)) return { ok: false, problems: [{ path: "", message: `Must be an object with "version", "data" and "files".` }] };
-  unknownFields(input, ["version", "data", "files", "friends", "entities"], "");
+  function playersSection(value: unknown, at: string): PlayersSection {
+    const built: PlayersSection = {};
+    if (!isObject(value)) {
+      problem(at, 'Must be an object, e.g. { "uniqueNames": true }.');
+      return built;
+    }
+    unknownFields(value, ["uniqueNames", "releaseAfter"], at);
+    if (value.uniqueNames !== undefined) {
+      if (typeof value.uniqueNames !== "boolean") problem(`${at}/uniqueNames`, "Must be true or false, or left out for false.");
+      else if (value.uniqueNames) built.uniqueNames = true;
+    }
+    if (value.releaseAfter !== undefined) {
+      const after = value.releaseAfter;
+      if (typeof after !== "number" || !Number.isInteger(after) || after < 1 || after > MAX_RELEASE_AFTER) {
+        problem(`${at}/releaseAfter`, `Must be a whole number of seconds from 1 to ${MAX_RELEASE_AFTER}, or left out.`);
+      } else if (value.uniqueNames !== true) {
+        problem(`${at}/releaseAfter`, 'Only with "uniqueNames": true: without it no name is held.');
+      } else {
+        built.releaseAfter = after;
+      }
+    }
+    return built;
+  }
+
+  unknownFields(input, ["version", "data", "files", "friends", "entities", "players"], "");
   if (input.version !== 1) problem("/version", "Must be 1.");
   const policy: AccessPolicy = { version: 1, data: section(input.data, "/data"), files: section(input.files, "/files") };
   if (input.friends !== undefined) policy.friends = friendsSection(input.friends, "/friends");
   if (input.entities !== undefined) policy.entities = entityTypes(input.entities, "/entities");
+  if (input.players !== undefined) policy.players = playersSection(input.players, "/players");
   return problems.length > 0 ? { ok: false, problems } : { ok: true, policy };
 }
 

@@ -55,7 +55,7 @@ import type {
   WriteFence,
 } from "./ports.ts";
 import { DatabaseBusyError, DeletionFencedError, EntityGoneError, FencedError, filePath, isFailure, MAX_INVENTORY_HISTORY, MAX_RANKED_PLAYERS, PLAYER_ENTITY, SEASON_CLAIM_DAYS } from "./ports.ts";
-import { NameTakenError, type EntityNaming } from "./ports.ts";
+import { NameTakenError, type EntityNaming, type PlayerNaming } from "./ports.ts";
 import { dataProjectOf, dataRowBytes, fileProjectOf, ProjectDataLimitError, type ProjectDataLimits } from "./ports.ts";
 import {
   createMemoryConfigLog,
@@ -131,6 +131,7 @@ import {
   entityTypesOf,
   friendsOf,
   namePoolOf,
+  PLAYER_NAME_POOL,
   playerAccess,
   retainReason,
   validatePolicy,
@@ -2914,6 +2915,13 @@ export function createApp(deps: AppDeps): App {
     return { pool: namePoolOf(type), key: nameKey(name), at: at.toISOString(), releaseAfterMs: (type.releaseAfter ?? 0) * 1000 };
   }
 
+  /** How the project keeps players' display names unique (the policy's `players`), or undefined: names may repeat. */
+  async function playerNamingOf(ownerId: string): Promise<PlayerNaming | undefined> {
+    const players = (await policyOf(ownerId)).policy.players;
+    if (!players?.uniqueNames) return undefined;
+    return { keyOf: (name) => nameKey(name) || null, at: now().toISOString(), releaseAfterMs: (players.releaseAfter ?? 0) * 1000 };
+  }
+
   /** The refusal of a name another entity of the pool holds: the caller's own input and the pool, nothing of the holder. */
   function nameTaken(type: EntityType): HttpError {
     const pool = namePoolOf(type) ?? `type:${type.name}`;
@@ -4172,6 +4180,7 @@ export function createApp(deps: AppDeps): App {
         const ban = await banOf(project.ownerId, playerId);
         if (ban) throw playerBanned(ban);
       },
+      names: await playerNamingOf(project.ownerId),
     });
     if (isFailure(session)) throw new HttpError(session.status, session.error, session.code ? { code: session.code } : {});
     return json(session);
@@ -4239,7 +4248,24 @@ export function createApp(deps: AppDeps): App {
       const body = await readJsonObject(request, limits.maxJsonBodyBytes);
       onlyFields(body, ["displayName"]);
       const displayName = cleanDisplayName(body.displayName);
-      await identity.accounts.rename(project, player.playerId, displayName);
+      const names = await playerNamingOf(project.ownerId);
+      if (names && names.keyOf(displayName) === null) {
+        throw new HttpError(400, "displayName must have something to show: it is only invisible characters", {
+          code: "invalid_display_name",
+          field: "displayName",
+        });
+      }
+      try {
+        await identity.accounts.rename(project, player.playerId, displayName, names);
+      } catch (err) {
+        if (!(err instanceof NameTakenError)) throw err;
+        // The caller's own input and the pool; nothing of who holds it.
+        throw new HttpError(409, "This name is taken in this game: displayName must be one no other player holds; nothing was changed", {
+          code: "name_taken",
+          field: "displayName",
+          pool: PLAYER_NAME_POOL,
+        });
+      }
       return json({ playerId: player.playerId, displayName, provider: player.provider });
     }
 

@@ -190,13 +190,15 @@ export interface AccountOperations {
   providers(): string[];
   /**
    * `admit` is asked about the proven player id before any session is made (a ban, `BanStore`); when it throws,
-   * nothing is stored and the error is the answer.
+   * nothing is stored and the error is the answer. `names`, when the project keeps display names unique: the claim a
+   * name would take (`PLAYER_NAME_POOL`). A sign-in never fails over a name: a name another player holds is not
+   * taken; an existing account keeps its own, a new one gets the name with a short suffix made from its id.
    */
   signIn(
     project: ProjectContext,
     provider: string,
     credentials: Record<string, unknown>,
-    options?: { admit?: (playerId: string) => Promise<void> }
+    options?: { admit?: (playerId: string) => Promise<void>; names?: PlayerNaming }
   ): Promise<Session | Failure>;
   /**
    * Account links, as on the website (its player-auth/identities.ts): several
@@ -208,8 +210,12 @@ export interface AccountOperations {
   listLinks(project: ProjectContext, playerId: string): Promise<LinkedIdentity[]>;
   link(project: ProjectContext, playerId: string, provider: string, credentials: Record<string, unknown>): Promise<boolean | Failure>;
   unlink(project: ProjectContext, playerId: string, identityId: string): Promise<boolean | Failure>;
-  rename(project: ProjectContext, playerId: string, displayName: string): Promise<void>;
-  /** Removes the account, its credentials and every session. */
+  /**
+   * With `names`, the account takes the name's claim in the same step as the rename (its old one released or reserved),
+   * or throws `NameTakenError` and changes nothing. A name with the same key as the account's own keeps its claim.
+   */
+  rename(project: ProjectContext, playerId: string, displayName: string, names?: PlayerNaming): Promise<void>;
+  /** Removes the account, its credentials, every session and its name's claims. */
   deleteAccount(project: ProjectContext, playerId: string): Promise<void>;
 }
 
@@ -259,6 +265,17 @@ export interface EntityNaming {
   /** Now, as the request decided it: when the claim is made and a reservation's end is counted from. */
   at: string;
   /** How long a released name stays reserved for its player; 0: freed at once. */
+  releaseAfterMs: number;
+}
+
+/**
+ * How a project keeps players' display names unique (the policy's `players`), for the sign-in: the claim of a name,
+ * counted from `at`. The pool is always `PLAYER_NAME_POOL`; a player's claim's entity id is `PLAYER_ENTITY`.
+ */
+export interface PlayerNaming {
+  /** The key of a name (`nameKey`), or null when nothing of it is left to compare. */
+  keyOf(displayName: string): string | null;
+  at: string;
   releaseAfterMs: number;
 }
 

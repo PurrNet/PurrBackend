@@ -234,6 +234,24 @@ project declares the types in the access policy:
   catalog, kept per player, and not a bundle, a timed, instanced or pass item, nor one that grants on consume:
   publishing a policy that names another is refused. It shows in the inventory history as a `consume` with `ref`
   `rename:<entityId>`.
+- Each entity keeps at most one old name reserved: renaming again replaces the reservation, so nobody squats a
+  trail of names.
+
+#### Unique player names (standalone sign-in only)
+
+```json
+{ "version": 1, "data": { "...": "..." }, "files": { "...": "..." }, "players": { "uniqueNames": true, "releaseAfter": 86400 } }
+```
+
+- `players.uniqueNames: true`: no two players of a project scope hold the same display name, compared like entity
+  names. `PATCH /api/player` with a taken name is `409 name_taken` (`field: "displayName"`, `pool: "players"`).
+- A sign-in never fails over a name: a new account whose name is taken gets it with a short suffix (`Ash #1f3a`); an
+  existing account signing in with someone else's name keeps its own.
+- A rename frees the old name at once (or keeps it for its player `releaseAfter` seconds, one at a time), and
+  deleting the account frees it. Turning it on keeps existing duplicates.
+- Player names have their own pool and no rename cost: on a PostgreSQL deployment the sign-in and the inventory live
+  in different databases, so the two could not change in one step. With PurrNet sign-in the website owns names
+  (`PATCH /api/player` is 501).
 
 ### Server tickets: how a game server knows who connected
 
@@ -739,7 +757,7 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 400 | `invalid_entity_name` | an entity's `name` that is not 1-64 characters of plain text | `field` |
 | 404 | `unknown_entity_type` | the type in the path is not one the project's access policy declares, or it is closed to players' clients (`player: "none"`): the same answer | |
 | 403 | `entity_limit`, `entity_total_limit` | the player has the most entities of this type (`maxPerPlayer`), or of all types together (16) | `limit`, `type` |
-| 409 | `name_taken` | the type keeps names unique (`uniqueNames`) and another entity of its pool holds this name, compared ignoring case, look-alike forms and invisible characters; nothing was changed. Names nothing of the holder | `field`, `pool` |
+| 409 | `name_taken` | the type keeps names unique (`uniqueNames`) and another entity of its pool holds this name, or the project keeps players' names unique (`players.uniqueNames`) and another player holds this display name; compared ignoring case, look-alike forms and invisible characters; nothing was changed. Names nothing of the holder | `field` (`name` or `displayName`), `pool` |
 | 402 | `rename_item_required` | the type's `renameCost` takes `amount` of `item` from the player's own inventory, and the player has fewer; nothing was changed | `item`, `amount` |
 | 409 | `rename_cost_unavailable` | the type's `renameCost` names an item the catalog cannot take now (removed, or changed into one a rename cannot consume): the studio fixes the catalog or the policy; nothing was changed | `item` |
 | 400 | `invalid_charge` | a server's rename with a `charge` that is not `true` or `false` | `field` |

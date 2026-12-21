@@ -1,8 +1,10 @@
 import { createHash, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
-import { isFailure } from "../ports.ts";
-import type { AccountOperations, Failure, IdentityService, LinkedIdentity, Player, ProjectContext, Session } from "../ports.ts";
+import { claimVerdict, reservedUntilOf } from "../names.ts";
+import { PLAYER_NAME_POOL } from "../policy.ts";
+import { isFailure, NameTakenError, PLAYER_ENTITY } from "../ports.ts";
+import type { AccountOperations, Failure, IdentityService, LinkedIdentity, Player, PlayerNaming, ProjectContext, Session } from "../ports.ts";
 import { scopedOwnerId } from "../scope.ts";
 import { transaction } from "./sqlite.ts";
 
@@ -149,6 +151,70 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
      VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`
   );
 
+  // Players' display names, when the project keeps them unique: claims in the stores' `name_claims` table (the same
+  // database), pool `PLAYER_NAME_POOL`, entity id `PLAYER_ENTITY`. Only ever read and written inside a transaction.
+  const selectNameClaim = db.prepare("SELECT player_id, entity_id, reserved_until FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ?");
+  const deleteNameClaim = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND name_key = ?");
+  const releaseHeldName = db.prepare(
+    "DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL"
+  );
+  // One reservation per account at most: a player renaming again and again never squats more than one old name.
+  const dropReservedNames = db.prepare(
+    "DELETE FROM name_claims WHERE owner_id = ? AND pool = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NOT NULL"
+  );
+  const reserveHeldName = db.prepare(
+    "UPDATE name_claims SET reserved_until = ? WHERE owner_id = ? AND pool = ? AND player_id = ? AND entity_id = ? AND reserved_until IS NULL"
+  );
+  const insertNameClaim = db.prepare(
+    "INSERT INTO name_claims (owner_id, pool, name_key, player_id, entity_id, claimed_at, reserved_until, generation, write_id) VALUES (?, ?, ?, ?, ?, ?, NULL, '', '')"
+  );
+  const deleteAccountNames = db.prepare("DELETE FROM name_claims WHERE owner_id = ? AND player_id = ?");
+
+  /** Whether the player may hold the name with this key: no claim, their own, or one no live account holds. */
+  function nameFree(ownerId: string, playerId: string, key: string, at: string): boolean {
+    const claim = selectNameClaim.get(ownerId, PLAYER_NAME_POOL, key) as
+      | { player_id: string; entity_id: string; reserved_until: string | null }
+      | undefined;
+    if (!claim) return true;
+    const live = selectAccountBorn.get(ownerId, claim.player_id) !== undefined;
+    const stored = { playerId: claim.player_id, entityId: claim.entity_id, reservedUntil: claim.reserved_until };
+    return claimVerdict(stored, { playerId, entityId: PLAYER_ENTITY }, at, live) === "free";
+  }
+
+  /** The player takes the name (checked free); the name they held before is released, or kept for them a while. */
+  function takeName(ownerId: string, playerId: string, key: string, names: PlayerNaming) {
+    deleteNameClaim.run(ownerId, PLAYER_NAME_POOL, key);
+    const until = reservedUntilOf(names.at, names.releaseAfterMs);
+    if (until === null) {
+      releaseHeldName.run(ownerId, PLAYER_NAME_POOL, playerId, PLAYER_ENTITY);
+    } else {
+      dropReservedNames.run(ownerId, PLAYER_NAME_POOL, playerId, PLAYER_ENTITY);
+      reserveHeldName.run(until, ownerId, PLAYER_NAME_POOL, playerId, PLAYER_ENTITY);
+    }
+    insertNameClaim.run(ownerId, PLAYER_NAME_POOL, key, playerId, PLAYER_ENTITY, names.at);
+  }
+
+  /**
+   * The name a signing-in account ends up with, its claim taken: the one asked for when it is free; else an existing
+   * account's own name (claimed when free: a duplicate from before the flag stays unclaimed), else the asked-for name
+   * with a short suffix from the player id, else `Player_<hash>`. Never refuses.
+   */
+  function settleName(ownerId: string, playerId: string, asked: string, names: PlayerNaming): string {
+    const stored = (selectAccountName.get(ownerId, playerId) as { display_name: string } | undefined)?.display_name;
+    const tag = sha256(`${ownerId}\n${playerId}`);
+    const candidates = [asked];
+    if (stored !== undefined) candidates.push(stored);
+    else candidates.push(`${asked.slice(0, MAX_DISPLAY_NAME - 6).trim()} #${tag.slice(0, 4)}`, `Player_${tag.slice(0, 8)}`);
+    for (const name of candidates) {
+      const key = names.keyOf(name);
+      if (key === null || !nameFree(ownerId, playerId, key, names.at)) continue;
+      takeName(ownerId, playerId, key, names);
+      return name;
+    }
+    // Every candidate held by someone else: an old account keeps its name unclaimed, as before the flag.
+    return stored ?? candidates[candidates.length - 1];
+  }
+
   /** The credential a password was checked against is still the username's: same hash, same account. */
   function credentialHolds(ownerId: string, username: string, passwordHash: string, playerId: string): boolean {
     const current = selectCredential.get(ownerId, username) as { password_hash: string; player_id: string } | undefined;
@@ -261,6 +327,8 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
           const bornNow = (selectAccountBorn.get(project.ownerId, identity.playerId) as { created_at: string } | undefined)?.created_at ?? null;
           if (bornNow !== bornAt) return false;
         }
+        // In the step that writes the account, so two sign-ins never both take a free name.
+        if (options.names) identity.displayName = settleName(project.ownerId, identity.playerId, identity.displayName, options.names);
         deleteExpiredSessions.run(createdAt.toISOString());
         insertSession.run(
           sha256(sessionToken),
@@ -286,8 +354,13 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
       return { sessionToken, ...signedIn, expiresAt };
     },
 
-    async rename(project, playerId, displayName) {
+    async rename(project, playerId, displayName, names) {
       transaction(db, () => {
+        const key = names ? names.keyOf(displayName) : null;
+        if (names && key !== null) {
+          if (!nameFree(project.ownerId, playerId, key, names.at)) throw new NameTakenError();
+          takeName(project.ownerId, playerId, key, names);
+        }
         for (const table of ["player_accounts", "player_sessions", "player_credentials"]) {
           db.prepare(`UPDATE ${table} SET display_name = ? WHERE owner_id = ? AND player_id = ?`).run(
             displayName,
@@ -308,6 +381,8 @@ export function createLocalIdentity(options: LocalIdentityOptions): IdentityServ
         for (const table of ["player_identities", "player_accounts", "player_sessions", "player_credentials"]) {
           db.prepare(`DELETE FROM ${table} WHERE owner_id = ? AND player_id = ?`).run(project.ownerId, playerId);
         }
+        // Its names go with it, free for anyone at once.
+        deleteAccountNames.run(project.ownerId, playerId);
       });
     },
 

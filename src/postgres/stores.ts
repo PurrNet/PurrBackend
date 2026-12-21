@@ -1181,6 +1181,8 @@ async function takeName(
   if (until === null) {
     await client.query(`DELETE FROM ${table} WHERE owner_id = $1 AND player_id = $2 AND entity_id = $3 AND reserved_until IS NULL`, [ownerId, playerId, entityId]);
   } else {
+    // One reservation per entity at most: renaming again and again never squats a trail of old names.
+    await client.query(`DELETE FROM ${table} WHERE owner_id = $1 AND player_id = $2 AND entity_id = $3 AND reserved_until IS NOT NULL`, [ownerId, playerId, entityId]);
     await client.query(`UPDATE ${table} SET reserved_until = $4 WHERE owner_id = $1 AND player_id = $2 AND entity_id = $3 AND reserved_until IS NULL`, [
       ownerId,
       playerId,
