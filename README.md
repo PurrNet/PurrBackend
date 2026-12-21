@@ -881,6 +881,13 @@ Security is the first requirement of this service; `test/security.test.ts` pins 
   after resolution, with no redirects, deadlines and size caps.
 - TLS is expected from the proxy in front; the service itself speaks plain HTTP.
 
+## Versions
+
+Each change merged into `main` that adds a feature or fixes a bug is released on its own: a version tag, a
+[GitHub release](https://github.com/PurrNet/PurrBackend/releases) and an entry in [CHANGELOG.md](CHANGELOG.md).
+Commit messages decide the version: `feat:` is a minor version, `fix:` and `perf:` a patch, a `BREAKING CHANGE:`
+footer a major one. Other commits (`docs:`, `test:`, `ci:`, `chore:`) release nothing.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

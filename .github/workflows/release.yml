@@ -1,0 +1,43 @@
+name: Release
+
+# Every push to main is checked, then released when its commits call for it: `feat:` makes a minor version, `fix:` and
+# `perf:` a patch, a `BREAKING CHANGE:` footer a major one. The release commits the version and CHANGELOG.md, tags it
+# and makes the GitHub release; its own commit says [skip ci], so it starts no run.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time: a second push waits for the first run instead of racing it for the next version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      # Actions and release tools are pinned exactly: this job can push to main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+
+      - name: Install the release tools
+        run: npm install --no-save semantic-release@25.0.9 @semantic-release/changelog@7.0.0 @semantic-release/git@11.0.1
+
+      - name: Release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npx semantic-release
