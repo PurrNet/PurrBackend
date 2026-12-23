@@ -940,8 +940,9 @@ export function createAdminTools(client: BackendClient): Tool[] {
 
     tool("get_hosting", "Read whether PurrNet hosts the functions",
       "Whether PurrNet hosts this scope's functions and who may deploy them (deployFrom: editor, github or both), the live " +
-        "version and the kept ones with their functions, or hosting: null when it is off. Logs are not here: they hold " +
-        "players' data and are read by a member in the editor or on the site.",
+        "version and the kept ones with their functions, or hosting: null when it is off. Logs are not here: they can " +
+        "hold players' data. A member reads them in the editor or on the site, or gives this assistant's token the cloud " +
+        "code deploy permission there, which adds a tool for them.",
       schema({ scope: SCOPE }, ["scope"]), "read",
       async (args) => call("GET", "/api/admin/functions/hosting", { scope: scopeOf(args) })),
 
