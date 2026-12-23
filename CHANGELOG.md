@@ -1,3 +1,10 @@
+## [1.2.2](https://github.com/PurrNet/PurrBackend/compare/v1.2.1...v1.2.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* a scope hosted again during the daily sweep gets its calls back at once ([26388e8](https://github.com/PurrNet/PurrBackend/commit/26388e883fde7d9ad84eef8faaa8b956a0bffc1c))
+
 ## [1.2.1](https://github.com/PurrNet/PurrBackend/compare/v1.2.0...v1.2.1) (2026-12-23)
 
 
