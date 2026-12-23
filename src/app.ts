@@ -3464,6 +3464,9 @@ export function createApp(deps: AppDeps): App {
           // refuse a request delayed past a newer deletion's. A website
           // that does not know the field ignores it.
           deletionId: deletion.id,
+          // When it began: the website leaves an account created after it alone, so a request that arrives late never
+          // deletes the one the id has signed up since.
+          startedAt: deletion.at,
         });
         if (isFailure(deleted) && deleted.status < 500) {
           // The identity service refused it (a used grant, a session it no longer takes): sending it again never helps.

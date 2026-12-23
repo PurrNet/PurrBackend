@@ -227,6 +227,17 @@ test("the website is asked to delete the account with the id of the deletion tha
   assert.ok(ids.every((id: unknown) => typeof id === "string" && /^\d+$/.test(id)));
 });
 
+// With the start, the website can tell the account this deletion is about from one signed up under the same id since.
+test("the website is told when the deletion that asks began, as its record says", async () => {
+  const { app, deletedAccounts } = setup();
+  await seed(app);
+  assert.equal((await call(app, "DELETE", ERASE, "erase_a")).status, 200);
+  const log = await call(app, "GET", "/api/admin/privacy-log", "ak_a");
+  const startedAt = (deletedAccounts[0] as { startedAt?: unknown }).startedAt;
+  assert.equal(typeof startedAt, "string");
+  assert.equal(startedAt, log.body.records[0].at);
+});
+
 test("an erasure grant's deletion is in the privacy log as the dashboard's", async () => {
   const { app } = setup();
   await seed(app);

@@ -153,9 +153,11 @@ export interface IdentityService {
    * session. True when there was one. With `sessionToken` it is the player
    * deleting themselves; without, a trusted server (secret key) naming
    * `playerId`. The identity service checks that again itself. Absent when
-   * the identity service cannot delete accounts.
+   * the identity service cannot delete accounts. `startedAt` is when the
+   * deletion that asks began (ISO 8601): an account created after it is
+   * another one, which this deletion is not about.
    */
-  deleteAccount?(request: ResolveRequest & { playerId: string; deletionId?: string }): Promise<boolean | Failure>;
+  deleteAccount?(request: ResolveRequest & { playerId: string; deletionId?: string; startedAt?: string }): Promise<boolean | Failure>;
   /**
    * The player's copy of their events in the project's Telemetry, which the website holds (a data access request
    * covers it): asked for with the same credentials and the same rule as `deleteAccount` (the session's own player,
