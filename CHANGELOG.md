@@ -1,3 +1,10 @@
+## [1.2.1](https://github.com/PurrNet/PurrBackend/compare/v1.2.0...v1.2.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* get_hosting says how an assistant can be given a scope's logs ([3d30f95](https://github.com/PurrNet/PurrBackend/commit/3d30f95c2728c1b1f542eeb369f2ea21b6a2ac66))
+
 # [1.2.0](https://github.com/PurrNet/PurrBackend/compare/v1.1.1...v1.2.0) (2026-12-23)
 
 
