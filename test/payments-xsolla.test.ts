@@ -577,3 +577,37 @@ test("the Test button says what is wrong: a refused key, a foreign project, miss
   assert.equal(result.ok, false);
   assert.ok(!result.message.includes(API_KEY));
 });
+
+// ---------------------------------------------------------------------------
+// An abandoned checkout
+// ---------------------------------------------------------------------------
+
+test("an abandoned checkout's page is closed at Xsolla, unless a payment has begun on it", async () => {
+  const { ctx, requests } = setup();
+  const started = await xsollaProvider.checkout!(ctx, order({ USD: 499 }));
+  assert.equal(started.abandonRef, "tok_abc.DEF-123");
+  assert.ok(xsollaProvider.abandon);
+
+  requests.length = 0;
+  const closed = setup(SETTINGS, () => answer(200, { token: "tok_abc.DEF-123", status: "expired" }));
+  assert.equal(await xsollaProvider.abandon(closed.ctx, "tok_abc.DEF-123"), "ended");
+  const sent = closed.requests[0]!;
+  assert.deepEqual([sent.method, sent.url], ["POST", "https://api.xsolla.com/merchant/v2/projects/44056/token/tok_abc.DEF-123/expire"]);
+  assert.equal(sent.headers?.authorization, basic("121212", API_KEY));
+  assert.equal(sent.headers?.["content-type"], "application/json", "Xsolla answers 415 without it");
+
+  const begun = setup(SETTINGS, () => answer(409, { token: "tok_abc.DEF-123", status: "invoice_already_created" }));
+  assert.equal(await xsollaProvider.abandon(begun.ctx, "tok_abc.DEF-123"), "open");
+});
+
+test("anything but Xsolla's word that the page is closed is a failure, and never names the token or the key", async () => {
+  const token = "tok_SECRET";
+  for (const reply of [answer(200, { status: "active" }), answer(200, "<html>"), answer(400, {}), answer(403, {}), answer(404, {}), answer(500, {})]) {
+    const error = await rejects(xsollaProvider.abandon!(setup(SETTINGS, () => reply).ctx, token));
+    assert.equal(error.code, "store_unavailable");
+    assert.ok(!error.message.includes(token) && !error.message.includes(API_KEY));
+  }
+  const strange = setup();
+  await rejects(xsollaProvider.abandon!(strange.ctx, "../../merchants/1/token"));
+  assert.equal(strange.requests.length, 0, "a token that is not one never reaches a URL");
+});

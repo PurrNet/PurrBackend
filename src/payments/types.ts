@@ -189,6 +189,8 @@ export interface CheckoutStarted {
   next: CheckoutNext;
   /** The store's own reference for the order (Steam's order id, a Stripe session id), kept on the order. */
   storeRef?: string;
+  /** What `PaymentProvider.abandon` needs to close this checkout: kept sealed, in nothing a player or studio reads. */
+  abandonRef?: string;
 }
 
 /** What a store's notification said, about one of our orders or one store transaction. */
@@ -275,6 +277,14 @@ export interface PaymentProvider {
     order: { id: string; storeRef: string | null; product: PaymentProduct },
     input: Readonly<Record<string, unknown>>
   ): Promise<VerifiedPayment | "pending" | "failed">;
+  /**
+   * Checkout flow, for a store that never says a page was left unpaid (Xsolla): closes the checkout at the store, so
+   * nobody can pay on it any more. `ref` is the checkout's `abandonRef`. "ended": the store said it is closed and unpaid,
+   * the only answer that frees its place in a product's limit; "open": a payment has begun on it. Called by the app's
+   * sweep once the order is `ORDER_PENDING_MS` old, and again later after "open" or a failure, so it must be safe to call
+   * more than once. Throws `PaymentError` (or anything) when the store did not say.
+   */
+  abandon?(ctx: ProviderContext, ref: string): Promise<"ended" | "open">;
   /** A store's notification: checks its signature with the settings first, then reads it. Never throws on bad input. */
   webhook?(ctx: ProviderContext, body: Buffer, headers: Headers): Promise<WebhookResult>;
   /**

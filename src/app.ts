@@ -144,7 +144,7 @@ import { cleanName, MAX_NAME_LENGTH, nameKey } from "./names.ts";
 import type { AnalyticsSink, BanStore, HostedComputeMonth, ResolveRequest, TelemetryExport } from "./ports.ts";
 import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
 import type { HostingLiveAlertStore, HostingNotice, HostingNoticeClaim, HostingNoticeStore, ProjectPurge } from "./ports.ts";
-import { MAX_PENDING_ORDERS, MAX_SCHEDULE_RUNS } from "./ports.ts";
+import { MAX_PENDING_ORDERS, MAX_SCHEDULE_RUNS, ORDER_PENDING_MS } from "./ports.ts";
 import type { ScheduleRun, ScheduleState, ScheduleStore } from "./ports.ts";
 import { createMemoryScheduleStore } from "./local/schedules.ts";
 import { createMemoryHostingLiveAlertStore, createMemoryHostingNoticeStore } from "./local/hosting-notices.ts";
@@ -674,8 +674,9 @@ export interface App {
   removeDueObjects(): Promise<number>;
   /**
    * Tells stores again of the deliveries they could not be told of when a receipt was granted (Google Play's consume,
-   * without which Play refunds the purchase), every owner's (main.ts calls it on a timer in every instance; the
-   * store's leases keep one to one of them). Resolves to how many were tried or given up.
+   * without which Play refunds the purchase), and closes the web checkouts nobody paid at a store that never says so
+   * itself (Xsolla), every owner's (main.ts calls it on a timer in every instance; the store's leases keep one to one
+   * of them). Resolves to how many were tried or given up.
    */
   retryFulfillments(): Promise<number>;
   /**
@@ -1001,6 +1002,8 @@ const FULFILL_RETRY_MS = 30 * 60_000;
 const FULFILL_LEASE_MS = 5 * 60_000;
 /** After this, a store refunds a purchase it was never told of (Google Play: three days), so the sweep gives up. */
 const FULFILL_WINDOW_MS = 3 * 24 * 60 * 60_000;
+/** How long after a store said a payment has begun on an old checkout (`PaymentProvider.abandon`) it is asked again. */
+const ABANDON_RETRY_MS = 24 * 60 * 60_000;
 /** Tries of a payment settings save that lost the race to another (each runs the store's setup again). */
 const PAYMENT_SAVE_ATTEMPTS = 3;
 /** Player exports built at once on one instance (`exportPlayer`): each may hold about a hundred megabytes. */
@@ -8478,8 +8481,53 @@ export function createApp(deps: AppDeps): App {
     }
   }
 
+  /**
+   * What closes a checkout nobody paid (`PaymentProvider.abandon`), sealed for this order and kept where a delivery owed
+   * to a store is (a checkout never has one): due when the order stops being pending on our clock.
+   */
+  function owedAbandon(ownerId: string, orderId: string, ref: string): { receipt: string; dueAt: string } {
+    const sealed = sealText(requirePayments(), abandonContext(ownerId, orderId), ref);
+    return { receipt: sealed, dueAt: new Date(now().getTime() + ORDER_PENDING_MS).toISOString() };
+  }
+
+  function abandonContext(ownerId: string, orderId: string): string {
+    return `purr-payments\n${ownerId}\n${orderId}\nabandon`;
+  }
+
+  /**
+   * A checkout old enough to be over: still unpaid, its store closes the page, and only its word that nobody can pay
+   * there any more ends the order and frees its place in a product's limit. A payment begun, or a store that cannot be
+   * asked, leaves the order as it is, to be asked again.
+   */
+  async function closeAbandoned(owed: OwedFulfillment, provider: PaymentProvider, scope: string, at: number): Promise<void> {
+    const { ownerId, playerId, id } = owed;
+    const when = new Date(at).toISOString();
+    const again = (inMs: number) => inventoryBase.setFulfillment(ownerId, playerId, id, { receipt: owed.receipt, dueAt: new Date(at + inMs).toISOString() });
+    try {
+      const order = await inventoryBase.findOrder(ownerId, { id }, when);
+      // Read at `when`, a pending order this old says failed; anything else was heard of already.
+      if (order && (order.state === "pending" || order.state === "failed")) {
+        const setup = await paymentSetupOf(ownerId, provider);
+        if (!setup || !provider.abandon) throw new Error("no settings");
+        const ref = openText(paymentsKey as Buffer, abandonContext(ownerId, id), owed.receipt);
+        const answer = await provider.abandon(providerContext(scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets }), ref);
+        if (answer !== "ended") {
+          await again(ABANDON_RETRY_MS);
+          return;
+        }
+        await inventoryBase.updateOrder(ownerId, playerId, id, { state: "failed" }, { at: when });
+      }
+      await inventoryBase.setFulfillment(ownerId, playerId, id, null);
+    } catch (err) {
+      console.error(`[backend] payment provider ${provider.id} could not close an old checkout; asked again later:`, err instanceof Error ? err.name : "error");
+      await again(FULFILL_RETRY_MS).catch(() => false);
+    }
+  }
+
   async function retryFulfillment(owed: OwedFulfillment, at: number): Promise<void> {
     const provider = paymentProviders.find((p) => p.id === owed.provider);
+    const scoped = OWNER_RE.exec(owed.ownerId);
+    if (provider?.abandon && scoped) return closeAbandoned(owed, provider, scoped[2], at);
     const fulfill = provider?.fulfill;
     const owner = OWNER_RE.exec(owed.ownerId);
     const clear = () => inventoryBase.setFulfillment(owed.ownerId, owed.playerId, owed.id, null);
@@ -8865,6 +8913,10 @@ export function createApp(deps: AppDeps): App {
     let current = created.order;
     if (started.storeRef !== undefined) {
       current = (await inventory.updateOrder(owner, subject.playerId, order.id, { storeRef: started.storeRef }, { at: now().toISOString() })) ?? current;
+    }
+    // Kept before the player is given the page: without it, a page left unpaid would hold its place for good.
+    if (provider.abandon && started.abandonRef !== undefined) {
+      await inventory.setFulfillment(owner, subject.playerId, order.id, owedAbandon(owner, order.id, started.abandonRef));
     }
     return json({ order: orderResponse(current), next: started.next });
   }
