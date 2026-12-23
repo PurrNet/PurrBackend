@@ -1386,6 +1386,25 @@ export function banStoreContract(
     assert.deepEqual(await store.get(OWNER, A, at(0)), { expiresAt: null });
   });
 
+  test(`${name}: extend sets a ban or makes it longer, and never shortens one in force`, async () => {
+    const store = await create();
+    await store.extend(OWNER, A, at(10), at(0));
+    assert.deepEqual(await store.get(OWNER, A, at(0)), { expiresAt: at(10) }, "none yet: set");
+    await store.extend(OWNER, A, at(5), at(0));
+    assert.deepEqual(await store.get(OWNER, A, at(0)), { expiresAt: at(10) }, "a shorter one changes nothing");
+    await store.extend(OWNER, A, at(30), at(0));
+    assert.deepEqual(await store.get(OWNER, A, at(0)), { expiresAt: at(30) });
+    await store.extend(OWNER, A, at(50), at(40));
+    assert.deepEqual(await store.get(OWNER, A, at(40)), { expiresAt: at(50) }, "one that ran out does not count");
+    await store.extend(OWNER, A, null, at(40));
+    assert.deepEqual(await store.get(OWNER, A, at(40)), { expiresAt: null });
+    await store.extend(OWNER, A, at(59), at(40));
+    assert.deepEqual(await store.get(OWNER, A, at(40)), { expiresAt: null }, "a permanent ban stays permanent");
+    // At the same moment, in any order: the longest one stands.
+    await Promise.all([at(20), null, at(30)].map((end) => store.extend(OWNER, B, end, at(0))));
+    assert.deepEqual(await store.get(OWNER, B, at(0)), { expiresAt: null });
+  });
+
   test(`${name}: lift ends a ban in force, and says false for none or one that ran out`, async () => {
     const store = await create();
     assert.equal(await store.lift(OWNER, A, at(0)), false);

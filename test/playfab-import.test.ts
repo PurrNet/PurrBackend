@@ -133,6 +133,7 @@ function playFabTitle() {
       case "GetPlayerStatistics": return ok({ Statistics: p.Statistics });
       case "GetUserInventory": return ok({ Inventory: p.Inventory, VirtualCurrency: p.VirtualCurrency });
       case "GetAllUsersCharacters": return ok({ Characters: p.Characters.map(({ CharacterId, CharacterName, CharacterType }: any) => ({ CharacterId, CharacterName, CharacterType })) });
+      case "GetUserBans": return ok({ BanData: p.Bans ?? [] });
       case "GetCharacterData": return ok({ Data: character().Data });
       case "GetCharacterReadOnlyData": return ok({ Data: character().ReadOnly });
       case "GetCharacterInternalData": return ok({ Data: {} });
@@ -140,7 +141,7 @@ function playFabTitle() {
     }
     return Response.json({ code: 404, errorCode: 1123, errorMessage: "unknown api" }, { status: 404 });
   };
-  return { fetcher, calls, exportsStarted: () => exportsStarted, mostAtOnce: () => mostAtOnce, fail: (api: string, times: number, status: number) => void (failAt = { api, times, status }) };
+  return { players, fetcher, calls, exportsStarted: () => exportsStarted, mostAtOnce: () => mostAtOnce, fail: (api: string, times: number, status: number) => void (failAt = { api, times, status }) };
 }
 
 const MAPPING = {
@@ -225,7 +226,7 @@ test("a plan maps keys, statistics, currencies, items and characters, and lists 
     internal: {},
     statistics: { "Play Time": 10, Halloween: 3 },
     inventory: [{ ItemId: "pet_cat" }, { ItemId: "skin_ticket", RemainingUses: 2 }, { ItemId: "skin_ticket", RemainingUses: 1 }, { ItemId: "gone" }],
-    virtualCurrency: { GC: 40, ZZ: 5 },
+    virtualCurrency: { GC: 40, ZZ: 5 }, bans: [],
     characters: [{ characterId: "C1", name: "Adamant", type: "main", data: { hotbar_data: value([1]) }, readOnly: { stats: value({ hp: 1 }, "Public") }, internal: {}, statistics: { "Level": 5 } }],
   }, mapping);
   assert.equal(planned.match, "steam:76561198000000001");
@@ -243,6 +244,7 @@ test("a plan takes only the character types the mapping names, even from an expo
     playFabId: "AAAA000000000008",
     account: { username: null, displayName: null, steamId: null, googlePlayId: null, created: null },
     data: {}, readOnly: {}, internal: {}, statistics: {}, inventory: [], virtualCurrency: {},
+    bans: [],
     characters: [character("C1", "main"), character("C2", "test")],
   }, mapping);
   assert.deepEqual((planned.bundle.entities as { id: string }[]).map((e) => e.id), ["C1"]);
@@ -259,6 +261,7 @@ test("each PlayFab character type can become its own entity type, so a game's al
     playFabId: "AAAA000000000006",
     account: { username: null, displayName: null, steamId: null, googlePlayId: null, created: null },
     data: {}, readOnly: {}, internal: {}, statistics: {}, inventory: [], virtualCurrency: {},
+    bans: [],
     characters: [character("C1", "main"), character("C2", "alpha1"), character("C3", "dev")],
   }, mapping);
   assert.deepEqual((planned.bundle.entities as { id: string; type: string }[]).map((e) => [e.id, e.type]), [["C1", "characters"], ["C2", "alphaCharacters"]]);
@@ -292,7 +295,7 @@ test("a prefix rule packs many small keys into one value, so a holder stays unde
       flag_x: value(1, "Public"), flag_y: value(2, "Public"),
       other: value(3),
     },
-    internal: {}, statistics: {}, inventory: [], virtualCurrency: {}, characters: [],
+    internal: {}, statistics: {}, inventory: [], virtualCurrency: {}, characters: [], bans: [],
   }, mapping);
   assert.deepEqual(planned.bundle.data, { keycards: { kc_a1: 1, kc_b2: "open" }, tut_boat: true, flags: { flag_x: 1, flag_y: 2 } });
   assert.deepEqual(planned.bundle.public, ["flags"], "a packed value is public only when every key in it was");
@@ -308,7 +311,7 @@ test("two PlayFab keys mapped onto one Purr key: the first rule keeps it, the ot
     playFabId: "AAAA000000000009",
     account: { username: null, displayName: null, steamId: null, googlePlayId: null, created: null },
     data: {}, readOnly: { save: value({ from: "readOnly" }) }, internal: { save: value({ from: "internal" }) },
-    statistics: {}, inventory: [], virtualCurrency: {}, characters: [],
+    statistics: {}, inventory: [], virtualCurrency: {}, characters: [], bans: [],
   }, mapping);
   assert.deepEqual(planned.bundle.data, { save: { from: "readOnly" } });
   assert.deepEqual(planned.skipped, ["internal:save (name taken: save)"]);
@@ -385,6 +388,61 @@ test("export, plan, import: stopped and run again at every step, each player arr
     const all = await refreshMappings(out, backend, log);
     assert.deepEqual(Object.keys(all).sort(), ["AAAA000000000001", "BBBB000000000002"]);
     assert.equal(all.BBBB000000000002.playerId, bob.playerId);
+  } finally {
+    await rm(out, { recursive: true, force: true });
+  }
+});
+
+const exportedPlayer = (bans: unknown) => ({
+  playFabId: "AAAA000000000001",
+  account: { username: null, displayName: null, steamId: null, googlePlayId: null, created: null },
+  data: {}, readOnly: {}, internal: {}, statistics: {}, inventory: [], virtualCurrency: {}, characters: [],
+  ...(bans === undefined ? {} : { bans }),
+}) as any;
+
+test("a plan takes the longest ban still in force, with its reason, whatever PlayFab still calls active", () => {
+  const at = new Date("2026-12-23T12:00:00Z");
+  const plan = (bans: unknown, mapping: unknown = MAPPING) => planPlayer(exportedPlayer(bans), parseMapping(mapping), at);
+  const ended = { Active: true, Expires: "2026-12-01T00:00:00Z", Reason: "old" };
+  const revoked = { Active: false, Reason: "a mistake" };
+  const week = { Active: true, Expires: "2026-12-30T00:00:00Z", Reason: "Spam" };
+  const month = { Active: true, Expires: "2027-01-23T00:00:00.1234567Z", Reason: "Cheating" };
+  const forever = { Active: true, Reason: "Aimbot" };
+  assert.equal(plan([]).bundle.ban, undefined);
+  assert.equal(plan([ended, revoked]).bundle.ban, undefined, "expired bans may still read Active; a revoked one has no end");
+  assert.deepEqual(plan([week, ended, month]).bundle.ban, { expiresAt: "2027-01-23T00:00:00.123Z", reason: "Cheating" });
+  assert.deepEqual(plan([month, forever, revoked]).bundle.ban, { expiresAt: null, reason: "Aimbot" });
+  assert.deepEqual(plan([{ Active: true }]).bundle.ban, { expiresAt: null }, "no reason given");
+  // An end that cannot be read is a problem to look at, never a ban dropped in silence.
+  assert.deepEqual(plan([{ Active: true, Expires: "whenever" }]).bundle.ban, { expiresAt: "whenever" });
+
+  const off = plan([forever], { ...MAPPING, player: { ...MAPPING.player, bans: false } });
+  assert.deepEqual([off.bundle.ban, off.skipped], [undefined, ["ban"]]);
+  assert.throws(() => parseMapping({ ...MAPPING, player: { ...MAPPING.player, bans: "yes" } }), /player\.bans/);
+  // A player exported before the tool read bans: said, not taken for a player without one.
+  assert.deepEqual(plan(undefined).skipped, ["bans (exported by an older version: export this player again)"]);
+});
+
+test("a PlayFab ban is exported, planned and applied: the Steam player is banned, the reason kept for the server", async () => {
+  const out = await mkdtemp(join(tmpdir(), "playfab-import-"));
+  try {
+    const mapping = parseMapping(MAPPING);
+    const title = playFabTitle();
+    title.players.AAAA000000000001.Bans = [{ BanId: "B1", PlayFabId: "AAAA000000000001", Active: true, Expires: "2099-01-01T00:00:00Z", Reason: "Aimbot" }];
+    const playfab = createPlayFabClient({ titleId: "ABC12", secretKey: "playfab-secret", baseUrl: "http://playfab.test", fetch: title.fetcher, retry: quick });
+    await exportPlayers(playfab, mapping, out, () => {});
+    const { app, fetcher } = backendApp();
+    await configure(app);
+    const backend = backendClient(mapping, SECRET, { fetch: fetcher, retry: quick });
+    // The project's policy shows every name to its player: the reason would be theirs to read, so the plan says so.
+    const visible = await planBundles(mapping, out, () => {}, { backend });
+    assert.deepEqual([visible.banned, Object.keys(visible.problems)], [1, ["ban_reason_visible"]]);
+    await admin(app, "/api/admin/policy", { version: 1, data: { default: "write", rules: [{ match: "private.*", player: "none" }] }, files: { default: "write", rules: [] }, entities: [{ name: "characters", player: "read", maxPerPlayer: 5, public: true }] });
+    assert.equal((await planBundles(mapping, out, () => {}, { backend })).withProblems, 0);
+    await importBundles(mapping, out, backend, () => {}, { applyMatched: true });
+    const ada = `/api/server/players/${encodeURIComponent("steam:76561198000000001")}`;
+    assert.deepEqual((await get(app, `${ada}/ban`)).body, { banned: true, expiresAt: "2099-01-01T00:00:00.000Z" });
+    assert.equal((await get(app, `${ada}/data/private.ban`)).body.value.reason, "Aimbot");
   } finally {
     await rm(out, { recursive: true, force: true });
   }

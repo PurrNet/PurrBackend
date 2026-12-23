@@ -1091,6 +1091,11 @@ export interface BanStore {
    * that ran out by `now` (a bounded number per call): the cleanup lives on the write paths, never on a read.
    */
   set(ownerId: string, subject: string, expiresAt: string | null, now: string): Promise<void>;
+  /**
+   * `set`, except that it never shortens a ban: one in force that ends later (or never) stays, decided in the same
+   * atomic step. For a legacy import, whose ban must not undo one the game set.
+   */
+  extend(ownerId: string, subject: string, expiresAt: string | null, now: string): Promise<void>;
   /** The subject's ban in force at `now`, or null: none, or one that ran out. Read only: it never writes. */
   get(ownerId: string, subject: string, now: string): Promise<{ expiresAt: string | null } | null>;
   /**

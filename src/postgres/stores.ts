@@ -2295,6 +2295,21 @@ export function createPostgresBanStore(pool: Pool, schema: string): BanStore {
         [ownerId, subject, expiresAt, now]
       );
     },
+    // The later end of the two, NULL being never (GREATEST would skip it). A ban that ran out is always the earlier one.
+    async extend(ownerId, subject, expiresAt, now) {
+      await pool.query(
+        `WITH swept AS (
+           DELETE FROM ${table} WHERE owner_id = $1 AND expires_at <= $4::timestamptz AND subject IN (
+             SELECT subject FROM ${table} WHERE owner_id = $1 AND subject <> $2 AND expires_at <= $4::timestamptz LIMIT 100
+           )
+         )
+         INSERT INTO ${table} AS kept (owner_id, subject, expires_at) VALUES ($1, $2, $3)
+         ON CONFLICT (owner_id, subject) DO UPDATE SET expires_at =
+           CASE WHEN kept.expires_at IS NULL OR EXCLUDED.expires_at IS NULL THEN NULL
+                ELSE GREATEST(kept.expires_at, EXCLUDED.expires_at) END`,
+        [ownerId, subject, expiresAt, now]
+      );
+    },
     async get(ownerId, subject, now) {
       const result = await pool.query(
         `SELECT expires_at FROM ${table} WHERE owner_id = $1 AND subject = $2 AND (expires_at IS NULL OR expires_at > $3::timestamptz)`,

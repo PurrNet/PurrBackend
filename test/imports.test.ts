@@ -454,6 +454,87 @@ test("an import marked applied whose bundle could not be removed removes it on t
   assert.equal(await base.get("imports:p1:scope:production", "legacy:playfab:LEGACY1", "bundle"), null, "the staged bundle is gone");
 });
 
+const FUTURE = "2099-01-01T00:00:00.000Z";
+const banOf = async (app: App, player: { server: string }) => (await call(app, "GET", `${player.server}/ban`)).body;
+
+test("an old account's ban comes with it: the player who takes it is banned, and the reason is only the server's to read", async () => {
+  const app = setup();
+  await configure(app);
+  assert.equal((await call(app, "PUT", "/api/admin/policy", { key: ADMIN, body: { ...POLICY, data: { default: "write", rules: [{ match: "private.*", player: "none" }] } } })).status, 200);
+  for (const [device, expiresAt] of [["alice", FUTURE], ["bob", null]] as const) {
+    const legacyId = `BANNED-${device}`;
+    const staged = await stage(app, legacyId, { data: { muted: true }, ban: { expiresAt, reason: "Aimbot" } });
+    assert.equal(staged.status, 200, JSON.stringify(staged.body));
+    const player = await signIn(app, device);
+    assert.deepEqual(await banOf(app, player), { banned: false, expiresAt: null }, "staging bans nobody");
+    assert.equal((await claim(app, player, legacyId)).status, 200);
+    assert.deepEqual(await banOf(app, player), { banned: true, expiresAt });
+    const refused = await call(app, "GET", "/api/player/data", { key: PUBLIC, session: player.session });
+    assert.deepEqual([refused.status, refused.body.code], [403, "player_banned"]);
+    assert.deepEqual((await call(app, "GET", `${player.server}/data/private.ban`)).body.value, { reason: "Aimbot", expiresAt });
+    // Lifted by the studio, it stays lifted: applying again bans nobody again.
+    assert.equal((await call(app, "DELETE", `${player.server}/ban`)).body.lifted, true);
+    assert.equal((await claim(app, player, legacyId)).body.alreadyApplied, true);
+    assert.equal((await banOf(app, player)).banned, false);
+    const values = await call(app, "GET", "/api/player/data", { key: PUBLIC, session: player.session });
+    assert.deepEqual(values.body.entries.map((e: any) => e.key), ["muted"], "the player never sees the reason");
+  }
+});
+
+test("an import never shortens a ban the game set, and a ban that ran out while the bundle waited is not one", async () => {
+  const app = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  assert.equal((await call(app, "PUT", `${alice.server}/ban`, { body: { expiresAt: null } })).status, 200);
+  assert.equal((await stage(app, "SHORTER", { ban: { expiresAt: FUTURE } })).status, 200);
+  assert.equal((await claim(app, alice, "SHORTER")).status, 200);
+  assert.deepEqual(await banOf(app, alice), { banned: true, expiresAt: null });
+
+  const bob = await signIn(app, "bob");
+  assert.equal((await stage(app, "ENDED", { data: { muted: true }, ban: { expiresAt: "2020-01-01T00:00:00Z" } })).status, 200);
+  assert.equal((await claim(app, bob, "ENDED")).status, 200);
+  assert.deepEqual(await banOf(app, bob), { banned: false, expiresAt: null });
+});
+
+test("an apply that fails after the claim has banned the player already", async () => {
+  let broken = true;
+  const app = setup({
+    wrapInventory: (store) => ({ ...store, apply: async (...args) => { if (broken) throw new Error("down"); return store.apply(...args); } }),
+  });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  await stage(app, "HALF", { items: { gold: 5 }, ban: { expiresAt: null } });
+  assert.equal((await claim(app, alice, "HALF")).status, 500);
+  assert.equal((await banOf(app, alice)).banned, true);
+  broken = false;
+  assert.equal((await claim(app, alice, "HALF")).status, 200);
+});
+
+test("a ban's reason the player could read is refused, and so is a ban that is not one", async () => {
+  const app = setup();
+  await configure(app); // this policy lets players read and write every name, private.* included
+  const visible = await stage(app, "R1", { ban: { expiresAt: null, reason: "Aimbot" } }, "?dryRun=true");
+  assert.deepEqual(visible.body.problems.map((p: any) => [p.at, p.code]), [["ban.reason", "ban_reason_visible"]]);
+  assert.equal((await stage(app, "R1", { ban: { expiresAt: null, reason: "Aimbot" } })).status, 400);
+  assert.equal((await stage(app, "R1", { ban: { expiresAt: null } })).status, 200, "a ban without a reason needs no hidden name");
+
+  const wrong: [unknown, string, string][] = [
+    [true, "ban", "invalid_field"],
+    [{}, "ban.expiresAt", "invalid_ban_expiry"],
+    [{ expiresAt: "soon" }, "ban.expiresAt", "invalid_ban_expiry"],
+    [{ expiresAt: "2099-02-30T00:00:00Z" }, "ban.expiresAt", "invalid_ban_expiry"],
+    [{ expiresAt: null, reason: 5 }, "ban.reason", "invalid_ban_reason"],
+    [{ expiresAt: null, reason: "x".repeat(1001) }, "ban.reason", "invalid_ban_reason"],
+    [{ expiresAt: null, by: "me" }, "ban.by", "unknown_field"],
+  ];
+  for (const [ban, at, code] of wrong) {
+    const answer = await stage(app, "R2", { ban }, "?dryRun=true");
+    assert.deepEqual(answer.body.problems.map((p: any) => [p.at, p.code]), [[at, code]], JSON.stringify(ban));
+  }
+  const twice = await stage(app, "R3", { data: { "private.ban": 1 }, ban: { expiresAt: null, reason: "x" } }, "?dryRun=true");
+  assert.ok(twice.body.problems.some((p: any) => p.at === "ban.reason" && p.code === "duplicate_key"), JSON.stringify(twice.body));
+});
+
 test("deleting the player removes their import mapping; their export lists it", async () => {
   const app = setup();
   await configure(app);
