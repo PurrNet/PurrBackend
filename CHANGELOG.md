@@ -1,3 +1,10 @@
+# [1.2.0](https://github.com/PurrNet/PurrBackend/compare/v1.1.1...v1.2.0) (2026-12-23)
+
+
+### Features
+
+* **imports:** PlayFab bans come with the player ([d871052](https://github.com/PurrNet/PurrBackend/commit/d8710520177ae3bd6dcf7acc01947787ca82b761))
+
 ## [1.1.1](https://github.com/PurrNet/PurrBackend/compare/v1.1.0...v1.1.1) (2026-12-23)
 
 
