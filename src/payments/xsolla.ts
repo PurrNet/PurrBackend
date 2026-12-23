@@ -281,11 +281,33 @@ async function checkout(ctx: ProviderContext, order: CheckoutOrder): Promise<Che
   }
   const orderId = isObject(body) ? body.order_id : undefined;
   const base = settings.sandbox ? PAY_STATION_SANDBOX : PAY_STATION;
-  // The token itself is not kept: it is a credential for the payment page and the order needs nothing from it.
+  // The token is a credential for the payment page: the app keeps it sealed, only to close the page (`abandon`).
   return {
     next: { type: "open_url", url: `${base}${encodeURIComponent(token)}` },
+    abandonRef: token,
     ...(Number.isSafeInteger(orderId) && (orderId as number) > 0 ? { storeRef: String(orderId) } : {}),
   };
+}
+
+/**
+ * Closes a checkout's payment page. Xsolla never says that a player left one, and its token lives 14 days, longer each
+ * time it is used, so no clock of ours says when it is over: Xsolla is asked to end it. It refuses (409) once a payment
+ * has begun with the token. Checked against developers.xsolla.com ("Invalidate token") on 2026-12-23, not yet live.
+ */
+async function abandon(ctx: ProviderContext, token: string): Promise<"ended" | "open"> {
+  const settings = requireSettings(ctx);
+  if (!TOKEN_RE.test(token) || /^\.+$/.test(token)) throw new PaymentError(502, "store_unavailable", `${STORE} answered something unexpected`);
+  const response = await call(ctx, {
+    method: "POST",
+    url: `${MERCHANT_API}/projects/${settings.projectId}/token/${encodeURIComponent(token)}/expire`,
+    // Xsolla answers 415 without the content type, though nothing is sent.
+    headers: { authorization: authorization(settings), "content-type": "application/json", accept: "application/json" },
+  });
+  if (response.status === 409) return "open";
+  if (response.status !== 200) throw new PaymentError(502, "store_unavailable", `${STORE} refused to close a checkout (HTTP ${response.status})`);
+  const body = storeJson(response, STORE);
+  if (!isObject(body) || body.status !== "expired") throw new PaymentError(502, "store_unavailable", `${STORE} answered something unexpected`);
+  return "ended";
 }
 
 /** Whether a 422 is Xsolla refusing `settings.external_id`: the project's External ID option is off. */
@@ -568,6 +590,7 @@ export const xsollaProvider: PaymentProvider = {
   validateProduct,
   checkoutInput,
   checkout,
+  abandon,
   webhook,
   testSettings,
 };

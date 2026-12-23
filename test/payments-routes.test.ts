@@ -102,6 +102,10 @@ const receiptStore: PaymentProvider = {
   },
 };
 
+/** What the fake web store answers when told a checkout is over (`abandon`), and the checkouts it was told of. */
+let webAbandon: "ended" | "open" | "down" = "ended";
+const abandoned: string[] = [];
+
 /** The buyer's address each fake-web checkout was given, in order. */
 const webBuyerAddresses: (string | undefined)[] = [];
 
@@ -116,7 +120,12 @@ const webStore: PaymentProvider = {
   validateProduct: (_entry, prices) => (prices ? [] : [{ field: "", message: "needs prices" }]),
   async checkout(_ctx, order) {
     webBuyerAddresses.push(order.buyerAddress);
-    return { next: { type: "open_url", url: `https://pay.store.test/${order.id}` }, storeRef: `sess_${order.id}` };
+    return { next: { type: "open_url", url: `https://pay.store.test/${order.id}` }, storeRef: `sess_${order.id}`, abandonRef: `page-token-${order.id}` };
+  },
+  async abandon(_ctx, ref) {
+    abandoned.push(ref);
+    if (webAbandon === "down") throw new Error(`store down ${ref}`);
+    return webAbandon;
   },
   async webhook(ctx, body, headers) {
     const events = readEvents(body, headers, ctx.settings.secret);
@@ -1144,6 +1153,66 @@ test("a checkout the store confirms on its own frees its place when the store sa
   assert.equal(read.body.order.state, "failed", read.text);
   const again = await checkout();
   assert.equal(again.status, 200, again.text);
+});
+
+test("an abandoned web checkout gives its place back once the store has closed its page, and never before", async () => {
+  // A store that says nothing of a page the player just closed (Xsolla) held a limited product's place for good.
+  abandoned.length = 0;
+  let at = Date.parse("2026-12-10T12:00:00.000Z");
+  const { app, db } = setup({ now: () => new Date(at) });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const checkout = () => call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "starter" } });
+  const first = await checkout();
+  const firstId = first.body.order.id as string;
+  assert.ok(!JSON.stringify(db.prepare("SELECT * FROM player_orders").all()).includes("page-token"), "the page's token is kept sealed");
+
+  at += 23 * 60 * 60 * 1000;
+  assert.equal(await app.retryFulfillments(), 0, "a player may still be paying");
+  assert.equal((await checkout()).body.code, "product_limit");
+
+  try {
+    // The store cannot be asked, then says a payment has begun: the place stays held both times.
+    at += 2 * 60 * 60 * 1000;
+    webAbandon = "down";
+    assert.equal(await app.retryFulfillments(), 1);
+    assert.equal((await checkout()).body.code, "product_limit", "an unheard store frees nothing");
+    webAbandon = "open";
+    at += 2 * 60 * 60 * 1000;
+    assert.equal(await app.retryFulfillments(), 1);
+    assert.equal((await checkout()).body.code, "product_limit", "a payment begun keeps its place");
+
+    // Closed at the store: nobody can pay on that page any more.
+    webAbandon = "ended";
+    at += 25 * 60 * 60 * 1000;
+    assert.equal(await app.retryFulfillments(), 1);
+  } finally {
+    webAbandon = "ended";
+  }
+  assert.deepEqual(abandoned, Array(3).fill(`page-token-${firstId}`));
+  const read = await call(app, "GET", `/api/player/purchases/${firstId}`, { session: alice.session, scope: "editor" });
+  assert.equal(read.body.order.state, "failed", read.text);
+  const again = await checkout();
+  assert.equal(again.status, 200, again.text);
+});
+
+test("a web checkout that was paid is never closed at the store", async () => {
+  abandoned.length = 0;
+  let at = Date.parse("2026-12-10T12:00:00.000Z");
+  const { app } = setup({ now: () => new Date(at) });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  const { body } = await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "starter" } });
+  const id = body.order.id as string;
+  const payment: VerifiedPayment = { transactionId: "cs_paid", orderId: id, sandbox: false, quantity: 1, paid: { amount: 199, currency: "USD" } };
+  assert.equal((await notify(app, webhookId, [{ type: "paid", orderId: id, payment }])).status, 200);
+  at += 25 * 60 * 60 * 1000;
+  assert.equal(await app.retryFulfillments(), 1);
+  assert.equal(await app.retryFulfillments(), 0, "looked at once, and forgotten");
+  assert.deepEqual(abandoned, []);
+  const read = await call(app, "GET", `/api/player/purchases/${id}`, { session: alice.session, scope: "editor" });
+  assert.equal(read.body.order.state, "granted", read.text);
 });
 
 test("a checkout finished through us (the store captures only when we ask) still lapses after a day: we check the limit before capturing", async () => {
