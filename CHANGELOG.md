@@ -1,3 +1,11 @@
+## [1.1.1](https://github.com/PurrNet/PurrBackend/compare/v1.1.0...v1.1.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **payments:** an abandoned Xsolla checkout gives its place in a product's limit back ([6f55acb](https://github.com/PurrNet/PurrBackend/commit/6f55acbb749e30476dc64a656e02976852ea89ad))
+* tell the website when an account deletion began ([c7e92da](https://github.com/PurrNet/PurrBackend/commit/c7e92da8165bd281521c6b8e14aab315f7098899))
+
 # [1.1.0](https://github.com/PurrNet/PurrBackend/compare/v1.0.0...v1.1.0) (2026-12-21)
 
 
