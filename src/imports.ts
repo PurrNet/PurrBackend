@@ -5,6 +5,16 @@
  * types) is checked in app.ts, against the configuration as it is when the bundle is staged and again when applied.
  */
 
+import { banExpiry } from "./bans.ts";
+
+/**
+ * Where an imported ban's reason is kept: the player's data, under the name the README gives for it. The ban itself
+ * (`BanStore`) holds only a hash and its end. It goes with the account; the ban does not.
+ */
+export const BAN_REASON_KEY = "private.ban";
+/** Characters of a ban's reason. */
+export const MAX_BAN_REASON = 1000;
+
 /** The source a bundle comes from: `playfab`, or a studio's own name. Lower case, like a sign-in provider. */
 export const IMPORT_SOURCE_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 /** An id in the source (a PlayFab id, a character id): opaque, no slash, no spaces. */
@@ -38,8 +48,16 @@ export interface ImportEntity extends ImportHolder {
   name: string;
 }
 
+export interface ImportBan {
+  /** ISO 8601, or null: banned for good. May be past: the ban then ran out while the bundle waited. */
+  expiresAt: string | null;
+  reason?: string;
+}
+
 export interface ImportBundle {
   player: ImportHolder;
+  /** The ban the old account was under, or null. */
+  ban: ImportBan | null;
   /** Item → count: stackable items and currencies of the player's own inventory. */
   items: Map<string, number>;
   entities: ImportEntity[];
@@ -65,7 +83,8 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
- * Reads a bundle: `{ data?, public?, stats?, items?, entities?: [{ id, type, name, data?, public?, stats? }] }`.
+ * Reads a bundle: `{ data?, public?, stats?, items?, ban?: { expiresAt, reason? }, entities?: [{ id, type, name, data?,
+ * public?, stats? }] }`.
  * Every problem is listed (up to 50), not only the first, so a dry run tells the studio everything at once.
  */
 export function parseImportBundle(raw: unknown, bounds: ImportBounds): ImportBundleResult {
@@ -133,8 +152,29 @@ export function parseImportBundle(raw: unknown, bounds: ImportBounds): ImportBun
   };
 
   if (!isObject(raw)) return { ok: false, problems: [{ at: "", code: "invalid_body", message: "An import is a JSON object" }] };
-  fields(raw, ["data", "public", "stats", "items", "entities"], "");
+  fields(raw, ["data", "public", "stats", "items", "ban", "entities"], "");
   const player = holder(raw, "");
+
+  let ban: ImportBan | null = null;
+  if (raw.ban !== undefined) {
+    if (!isObject(raw.ban)) problem("ban", "invalid_field", "ban must be an object: { expiresAt, reason? }");
+    else {
+      fields(raw.ban, ["expiresAt", "reason"], "ban");
+      const expiresAt = raw.ban.expiresAt === null ? null : banExpiry(raw.ban.expiresAt);
+      const { reason } = raw.ban;
+      if (expiresAt === undefined) {
+        problem("ban.expiresAt", "invalid_ban_expiry", "expiresAt must be null (banned for good) or a time, ISO 8601 such as 2026-12-01T00:00:00Z");
+      }
+      if (reason !== undefined) {
+        if (typeof reason !== "string" || reason.trim() === "" || reason.length > MAX_BAN_REASON) {
+          problem("ban.reason", "invalid_ban_reason", `reason is 1-${MAX_BAN_REASON} characters of text, or left out`);
+        }
+        if (player.data.has(BAN_REASON_KEY)) problem("ban.reason", "duplicate_key", `the reason is kept as "${BAN_REASON_KEY}", which data holds already`);
+        else if (player.data.size >= bounds.maxDataKeys) problem("ban.reason", "key_limit", `the reason is one of the player's ${bounds.maxDataKeys} keys, and data holds them all`);
+      }
+      ban = { expiresAt: expiresAt ?? null, ...(typeof reason === "string" ? { reason } : {}) };
+    }
+  }
 
   const items = new Map<string, number>();
   if (raw.items !== undefined) {
@@ -181,7 +221,7 @@ export function parseImportBundle(raw: unknown, bounds: ImportBounds): ImportBun
   }
 
   if (problems.length > 0) return { ok: false, problems };
-  return { ok: true, bundle: { player, items, entities } };
+  return { ok: true, bundle: { player, ban, items, entities } };
 }
 
 /** A bundle as stored while it waits: the same JSON shape it was read from, normalized. */
@@ -194,6 +234,7 @@ export function bundleJson(bundle: ImportBundle): string {
   return JSON.stringify({
     ...holder(bundle.player),
     items: Object.fromEntries(bundle.items),
+    ...(bundle.ban ? { ban: bundle.ban } : {}),
     entities: bundle.entities.map((e) => ({ id: e.id, type: e.type, name: e.name, ...holder(e) })),
   });
 }

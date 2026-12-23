@@ -95,7 +95,8 @@ import {
   type PassDefinition,
 } from "./items.ts";
 import { newTradeId, TRADE_ID_RE, tradeStateAt } from "./trades.ts";
-import { bundleJson, IMPORT_SOURCE_RE, LEGACY_ID_RE, MAX_IMPORT_BYTES, parseImportBundle, type ImportBundle, type ImportProblem } from "./imports.ts";
+import { banExpiry } from "./bans.ts";
+import { BAN_REASON_KEY, bundleJson, IMPORT_SOURCE_RE, LEGACY_ID_RE, MAX_IMPORT_BYTES, parseImportBundle, type ImportBundle, type ImportProblem } from "./imports.ts";
 import { claimsCloseAt, passHeld } from "./passes.ts";
 import {
   DEFAULT_SEASONS,
@@ -786,28 +787,6 @@ type RequestedInventoryOperation =
   | { op: "update"; instance: string; data?: string; bound?: boolean; ifVersion?: number };
 /** A server ticket: `pt_` and 32 random bytes, base64url. */
 const TICKET_RE = /^pt_[A-Za-z0-9_-]{43}$/;
-
-/** When a ban ends, as sent: ISO 8601 with seconds, at most milliseconds, and `Z` or an offset. */
-const BAN_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(?:Z|[+-](\d{2}):(\d{2}))$/;
-
-/**
- * A ban's end as `toISOString` writes it (so stored times compare as text), or undefined when the value is not a
- * time: not a string of the form above, a day or hour that does not exist (February 30 is not read as March 2), or
- * a moment past year 9999.
- */
-function banExpiry(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const match = BAN_TIME_RE.exec(value);
-  if (!match) return undefined;
-  const [year, month, day, hour, minute, second, offsetHours = 0, offsetMinutes = 0] = match.slice(1).map((part) => Number(part ?? 0));
-  const date = new Date(Date.UTC(year, month - 1, day));
-  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) return undefined;
-  if (hour > 23 || minute > 59 || second > 59 || offsetHours > 23 || offsetMinutes > 59) return undefined;
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) return undefined;
-  const iso = new Date(ms).toISOString();
-  return /^\d{4}-/.test(iso) ? iso : undefined;
-}
 
 /** How a ticket is stored: its SHA-256, never the ticket. */
 function ticketHash(ticket: string): string {
@@ -4824,7 +4803,12 @@ export function createApp(deps: AppDeps): App {
     const owner = project.ownerId;
     const problems: ImportProblem[] = [];
     const problem = (at: string, code: string, message: string) => problems.push({ at, code, message });
-    const types = entityTypesOf((await policyOf(owner)).policy);
+    const { policy } = await policyOf(owner);
+    const types = entityTypesOf(policy);
+    // The reason is written to the player's data for the game's servers: never where its player could read it.
+    if (bundle.ban?.reason !== undefined && playerAccess(policy.data, BAN_REASON_KEY) !== "none") {
+      problem("ban.reason", "ban_reason_visible", `the access policy lets players read "${BAN_REASON_KEY}", where the reason is kept: hide it (player "none"), or leave the reason out`);
+    }
     const { definitions } = await statDefinitionsOf(owner);
     const { catalog } = await itemCatalogOf(owner);
     const passes = passesOf(catalog);
@@ -5004,7 +4988,7 @@ export function createApp(deps: AppDeps): App {
     if (problems.length > 0) throw invalidImport(problems, 409);
     // Every write below is one more request of the server's budget.
     const holders = [bundle.player, ...bundle.entities];
-    const work = bundle.entities.length + (bundle.items.size > 0 ? 1 : 0) + holders.reduce((n, h) => n + h.data.size + (h.stats.size > 0 ? 1 : 0), 0);
+    const work = bundle.entities.length + (bundle.items.size > 0 ? 1 : 0) + (bundle.ban ? 2 : 0) + holders.reduce((n, h) => n + h.data.size + (h.stats.size > 0 ? 1 : 0), 0);
     if (work > 1) {
       const budget = budgetOf(subject, request);
       await spend(budget.name, budget.limit, work - 1);
@@ -5049,7 +5033,15 @@ export function createApp(deps: AppDeps): App {
     }
     const entityIds = claimValue.entities;
 
-    // 2. The entities, under their derived ids.
+    // 2. The old account's ban, before anything else is given: a failure further on leaves the player banned, never let
+    // in. It never shortens a ban the game set, and one that ran out while the bundle waited is none. A function's call
+    // grant, which may not ban (`playerBan`), only carries out here what the secret key staged.
+    const at = now().toISOString();
+    const ban = bundle.ban !== null && (bundle.ban.expiresAt === null || bundle.ban.expiresAt > at) ? bundle.ban : null;
+    if (ban) await bans.extend(owner, banSubject(owner, playerId), ban.expiresAt, at);
+    if (ban?.reason !== undefined) bundle.player.data.set(BAN_REASON_KEY, JSON.stringify({ reason: ban.reason, expiresAt: ban.expiresAt }));
+
+    // 3. The entities, under their derived ids.
     const registry = registryOf();
     const types = entityTypesOf((await policyOf(owner)).policy);
     for (const entity of bundle.entities) {
@@ -5070,7 +5062,7 @@ export function createApp(deps: AppDeps): App {
       }
     }
 
-    // 3. Values: written only where the player has none, so a value of the player's own always wins.
+    // 4. Values: written only where the player has none, so a value of the player's own always wins.
     const kept: string[] = [];
     const holderList: { holder: typeof bundle.player; entityId: string; entityType: string | undefined; label: string }[] = [
       { holder: bundle.player, entityId: PLAYER_ENTITY, entityType: undefined, label: "" },
@@ -5089,7 +5081,7 @@ export function createApp(deps: AppDeps): App {
       }
     }
 
-    // 4. Stats: the old value, as the higher of the two (the lower, for a stat that ranks low first). Never added.
+    // 5. Stats: the old value, as the higher of the two (the lower, for a stat that ranks low first). Never added.
     for (const { holder, entityId } of holderList) {
       if (holder.stats.size === 0) continue;
       let done = false;
@@ -5123,7 +5115,7 @@ export function createApp(deps: AppDeps): App {
       if (!done) throw new HttpError(409, "The stat definitions changed while this was imported: send it again", { code: "definitions_changed" });
     }
 
-    // 5. Items: one order of the old account, granted once by the store whatever happens to this request.
+    // 6. Items: one order of the old account, granted once by the store whatever happens to this request.
     if (bundle.items.size > 0) {
       let done = false;
       for (let attempt = 0; attempt < STAT_WRITE_ATTEMPTS && !done; attempt++) {
@@ -5159,7 +5151,7 @@ export function createApp(deps: AppDeps): App {
       if (!done) throw new HttpError(409, "The item catalog changed while this was imported: send it again", { code: "definitions_changed" });
     }
 
-    // 6. Done: the claim says so, and the bundle goes. What stays is the mapping, which goes with the account.
+    // 7. Done: the claim says so, and the bundle goes. What stays is the mapping, which goes with the account.
     const applied: ImportClaim = { ...claimValue, state: "applied", appliedAt: now().toISOString() };
     const finished = await ledgerWrite(project, playerId, legacy, "claim", JSON.stringify(applied), (claim as DataEntry).version, credit);
     if (!finished.ok) throw new HttpError(409, "The import changed while it was applied: send it again", { code: "version_conflict" });

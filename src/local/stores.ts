@@ -1323,6 +1323,10 @@ export function createSqliteBanStore(db: DatabaseSync): BanStore {
   const upsert = db.prepare(
     "INSERT INTO player_bans (owner_id, subject, expires_at) VALUES (?, ?, ?) ON CONFLICT (owner_id, subject) DO UPDATE SET expires_at = excluded.expires_at"
   );
+  // The later end of the two; max() with a NULL (never ends) is NULL. A ban that ran out is always the earlier one.
+  const lengthen = db.prepare(
+    "INSERT INTO player_bans (owner_id, subject, expires_at) VALUES (?, ?, ?) ON CONFLICT (owner_id, subject) DO UPDATE SET expires_at = max(player_bans.expires_at, excluded.expires_at)"
+  );
   const select = db.prepare("SELECT expires_at FROM player_bans WHERE owner_id = ? AND subject = ?");
   // The owner's bans that ran out, a bounded number per write (WITHOUT ROWID: by key). Never on a read.
   const sweep = db.prepare(
@@ -1337,6 +1341,12 @@ export function createSqliteBanStore(db: DatabaseSync): BanStore {
       transaction(db, () => {
         sweep.run(ownerId, ownerId, now);
         upsert.run(ownerId, subject, expiresAt);
+      });
+    },
+    async extend(ownerId, subject, expiresAt, now) {
+      transaction(db, () => {
+        sweep.run(ownerId, ownerId, now);
+        lengthen.run(ownerId, subject, expiresAt);
       });
     },
     async get(ownerId, subject, now) {
@@ -1389,6 +1399,13 @@ export function createMemoryBanStore(): BanStore {
     async set(ownerId, subject, expiresAt, now) {
       sweep(ownerId, now);
       bans.set(keyOf(ownerId, subject), expiresAt);
+    },
+    async extend(ownerId, subject, expiresAt, now) {
+      sweep(ownerId, now);
+      const key = keyOf(ownerId, subject);
+      const current = bans.get(key);
+      if (current === null || (current !== undefined && expiresAt !== null && current >= expiresAt)) return;
+      bans.set(key, expiresAt);
     },
     async get(ownerId, subject, now) {
       const key = keyOf(ownerId, subject);

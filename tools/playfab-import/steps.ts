@@ -14,7 +14,7 @@ import { mkdir, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { LEGACY_ID_RE, parseImportBundle, type ImportProblem } from "../../src/imports.ts";
 import { DEFAULT_RETRY, fetchOrRetry, RetryableError, withRetry, type Fetch, type RetryOptions } from "./http.ts";
-import type { PlayFabClient, PlayFabPlayer, PlayFabValue } from "./playfab.ts";
+import type { PlayFabBan, PlayFabClient, PlayFabPlayer, PlayFabValue } from "./playfab.ts";
 
 // --- the mapping --------------------------------------------------------------------------------------------
 
@@ -47,6 +47,8 @@ export interface Mapping {
     currencies: Record<string, string>;
     /** PlayFab ItemId → Purr item ("*": every item under its own name). Items not named are left out. */
     items: Record<string, string>;
+    /** Whether a ban in force comes along (it does unless the mapping says false). */
+    bans: boolean;
   };
   /** PlayFab characters → entities of one type; null: characters are left out. */
   /**
@@ -93,6 +95,7 @@ export function parseMapping(raw: unknown): Mapping {
   const items = player.items ?? {};
   need(isObject(currencies), "player.currencies maps currency codes to Purr items");
   need(isObject(items), "player.items maps PlayFab ItemIds to Purr items");
+  need(player.bans === undefined || typeof player.bans === "boolean", "player.bans is true or false (true when left out)");
   let characters: Mapping["characters"] = null;
   if (raw.characters !== undefined && raw.characters !== null) {
     const c = isObject(raw.characters) ? raw.characters : {};
@@ -119,7 +122,7 @@ export function parseMapping(raw: unknown): Mapping {
     playfab: { titleId: String(playfab.titleId), segmentId: String(playfab.segmentId), ...(typeof playfab.baseUrl === "string" ? { baseUrl: playfab.baseUrl } : {}) },
     backend: { url: String(backend.url).replace(/\/$/, ""), scope: typeof backend.scope === "string" ? backend.scope : "production" },
     match: { steam: match.steam === true },
-    player: { ...holder(player, "player"), currencies: currencies as Record<string, string>, items: items as Record<string, string> },
+    player: { ...holder(player, "player"), currencies: currencies as Record<string, string>, items: items as Record<string, string>, bans: player.bans !== false },
     characters,
   };
   if (problems.length > 0) throw new Error(`The mapping has problems:\n- ${problems.join("\n- ")}`);
@@ -251,6 +254,8 @@ export interface PlanReport {
   matched: number;
   waitingForClaim: number;
   withProblems: number;
+  /** Players under a ban that comes with them. */
+  banned: number;
   /** Problem code → how many players have it, and a few examples. */
   problems: Record<string, { count: number; examples: string[] }>;
   /** What the mapping leaves out, by name → how many players have it: check nothing important is in here. */
@@ -335,9 +340,35 @@ function holderBundle(
   };
 }
 
+/**
+ * The ban in force at `now` that ends last, as a bundle holds it, or null. `Active` alone does not say it is in force:
+ * PlayFab leaves it true on bans that ran out. An end that is no time is passed on as it is, for the plan to list as a
+ * problem rather than let the player in.
+ */
+function banInForce(bans: PlayFabBan[], now: Date): { expiresAt: string | null; reason?: string } | null {
+  let longest: { end: number; expiresAt: string | null; reason?: string } | null = null;
+  for (const ban of bans) {
+    if (ban.Active !== true) continue;
+    const parsed = ban.Expires ? Date.parse(ban.Expires) : Infinity;
+    if (parsed <= now.getTime()) continue;
+    const end = Number.isNaN(parsed) ? Infinity : parsed;
+    if (longest && longest.end >= end) continue;
+    const expiresAt = !ban.Expires ? null : Number.isNaN(parsed) ? ban.Expires : new Date(parsed).toISOString();
+    const reason = ban.Reason?.trim();
+    longest = { end, expiresAt, ...(reason ? { reason } : {}) };
+  }
+  if (!longest) return null;
+  const { expiresAt, reason } = longest;
+  return { expiresAt, ...(reason ? { reason } : {}) };
+}
+
 /** What the mapping makes of one exported player. */
-export function planPlayer(player: PlayFabPlayer, mapping: Mapping): Planned {
+export function planPlayer(player: PlayFabPlayer, mapping: Mapping, now: Date = new Date()): Planned {
   const skipped: string[] = [];
+  const inForce = banInForce(player.bans ?? [], now);
+  if (inForce && !mapping.player.bans) skipped.push("ban");
+  if (player.bans === undefined && mapping.player.bans) skipped.push("bans (exported by an older version: export this player again)");
+  const ban = mapping.player.bans ? inForce : null;
   const own = holderBundle({ data: player.data, readOnly: player.readOnly, internal: player.internal }, player.statistics, mapping.player, "", skipped);
   const items: Record<string, number> = {};
   const add = (item: string, count: number) => {
@@ -370,6 +401,7 @@ export function planPlayer(player: PlayFabPlayer, mapping: Mapping): Planned {
   const bundle = {
     ...own,
     ...(Object.keys(items).length > 0 ? { items } : {}),
+    ...(ban ? { ban } : {}),
     ...(entities.length > 0 ? { entities } : {}),
   };
   const match = mapping.match.steam && player.account.steamId && /^\d{17}$/.test(player.account.steamId) ? `steam:${player.account.steamId}` : null;
@@ -415,7 +447,7 @@ export async function planBundles(mapping: Mapping, out: string, log: Log, optio
   const planDir = join(out, "plan");
   await mkdir(planDir, { recursive: true });
   const files = (await readdir(join(out, "players"))).filter((f) => f.endsWith(".json")).sort();
-  const report: PlanReport = { players: 0, matched: 0, waitingForClaim: 0, withProblems: 0, problems: {}, skipped: {} };
+  const report: PlanReport = { players: 0, matched: 0, waitingForClaim: 0, withProblems: 0, banned: 0, problems: {}, skipped: {} };
   for (const file of files) {
     const player = (await readJson<PlayFabPlayer>(join(out, "players", file))) as PlayFabPlayer;
     const planned = planPlayer(player, mapping);
@@ -431,6 +463,7 @@ export async function planBundles(mapping: Mapping, out: string, log: Log, optio
     report.players++;
     if (planned.match) report.matched++;
     else report.waitingForClaim++;
+    if (planned.bundle.ban !== undefined) report.banned++;
     if (problems.length > 0) report.withProblems++;
     for (const p of problems) {
       const entry = (report.problems[p.code] ??= { count: 0, examples: [] });
@@ -443,7 +476,7 @@ export async function planBundles(mapping: Mapping, out: string, log: Log, optio
     }
   }
   await writeJson(join(out, "plan-report.json"), report);
-  log(`plan: ${report.players} players, ${report.matched} matched by Steam, ${report.waitingForClaim} wait for a claim, ${report.withProblems} with problems (plan-report.json)`);
+  log(`plan: ${report.players} players, ${report.matched} matched by Steam, ${report.waitingForClaim} wait for a claim, ${report.banned} banned, ${report.withProblems} with problems (plan-report.json)`);
   return report;
 }
 

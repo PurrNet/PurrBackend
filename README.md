@@ -456,7 +456,9 @@ in them. Values up to 64 KiB, 200 keys per scope.
 
 A studio moving a live game from PlayFab (or elsewhere) stages each old account's state as a bundle
 (`PUT /api/server/imports/:source/:legacyId`, `?dryRun=true` to check), and the game's server applies it once to the
-player it belongs to. Applying is safe to repeat and never overwrites what the player already has.
+player it belongs to. Applying is safe to repeat and never overwrites what the player already has. A bundle may carry a
+ban, `"ban": { "expiresAt": "<ISO time>" | null, "reason"?: "..." }`: applying it bans the player, never shortens a ban in
+force, and keeps the reason as the player's `private.ban` value, which the access policy must hide from players.
 `tools/playfab-import/` reads PlayFab and does the staging.
 
 ### Privacy: deletion, export and the logs

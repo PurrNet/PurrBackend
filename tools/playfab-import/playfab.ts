@@ -38,6 +38,15 @@ export interface PlayFabPlayer {
   inventory: { ItemId: string; ItemInstanceId?: string; RemainingUses?: number; CatalogVersion?: string; CustomData?: Record<string, string> }[];
   virtualCurrency: Record<string, number>;
   characters: PlayFabCharacter[];
+  /** Every ban, the revoked and expired ones too. Missing in a file written before the tool read bans. */
+  bans?: PlayFabBan[];
+}
+
+/** A PlayFab ban. An expired one may still say `Active`; a permanent one has no `Expires`. */
+export interface PlayFabBan {
+  Active?: boolean;
+  Expires?: string | null;
+  Reason?: string | null;
 }
 
 export interface PlayFabCharacter {
@@ -190,6 +199,7 @@ export function createPlayFabClient(options: PlayFabOptions) {
       const internal = await call<{ Data?: Record<string, PlayFabValue> }>("GetUserInternalData", one);
       const stats = await call<{ Statistics?: { StatisticName: string; Value: number }[] }>("GetPlayerStatistics", one);
       const inventory = await call<{ Inventory?: PlayFabPlayer["inventory"]; VirtualCurrency?: Record<string, number> }>("GetUserInventory", one);
+      const banned = await call<{ BanData?: PlayFabBan[] }>("GetUserBans", one);
       const listed = await call<{ Characters?: { CharacterId: string; CharacterName?: string; CharacterType?: string }[] }>("GetAllUsersCharacters", one);
       const characters: PlayFabCharacter[] = [];
       for (const c of listed.Characters ?? []) {
@@ -226,6 +236,8 @@ export function createPlayFabClient(options: PlayFabOptions) {
         inventory: inventory.Inventory ?? [],
         virtualCurrency: inventory.VirtualCurrency ?? {},
         characters,
+        // Only what a plan reads: a ban's address fields are personal data nothing here needs.
+        bans: (banned.BanData ?? []).map(({ Active, Expires, Reason }) => ({ Active, Expires, Reason })),
       };
     },
   };

@@ -1,7 +1,7 @@
 # PlayFab → PurrNet Backend migration
 
 Moves a PlayFab title's players into a PurrNet Backend project: account data, characters and their saves, statistics,
-virtual currency balances and inventory items.
+virtual currency balances, inventory items and bans.
 
 Node 24, no dependencies. Every step can be stopped (Ctrl+C, a crash, PlayFab throttling) and run again as it is.
 
@@ -59,6 +59,18 @@ with saves and stats). Fields:
 
 Values: PlayFab stores text; text that is JSON is imported as that JSON, anything else as a string.
 
+## Bans
+
+A player's PlayFab ban comes with them: of the bans still in force, the one that ends last. Applying the import bans the
+player (README, "Player bans") until the same time, or for good, and never shortens a ban your game set.
+
+- The reason is kept in the player's data as `private.ban` (`{ reason, expiresAt }`), for your servers. The access policy
+  must hide that name from players (the default one does); `plan --check` lists `ban_reason_visible` when it does not.
+- `"player": { "bans": false }` leaves bans out. The plan then counts them under `skipped` as `ban`.
+- A ban is found through the old account. Someone who never claims theirs and starts over under a new id is not banned.
+- Players exported before the tool read bans show up under `skipped`: delete their files in `migration/players/` and
+  `migration/export-state.json`, then run `export` again.
+
 ## Players without Steam: the claim
 
 Their bundles wait in the backend. The game's server applies one when the player proves both accounts: their PlayFab
@@ -75,9 +87,8 @@ Safe to send again. One old account per player and one player per old account (`
 
 ## What is not carried
 
-Item instance custom data, timed items, bundles and per-character inventories; PlayFab friends, groups, bans and
-title data; display names. See "Not built" in the design doc for what to do instead. PlayFab bans can be set again
-by the game's server with `PUT /api/server/players/<id>/ban` (README, "Player bans"); title data goes into project data.
+Item instance custom data, timed items, bundles and per-character inventories; PlayFab friends, groups and title data;
+display names. Title data goes into project data.
 
 PlayFab ids in the segment export are written without leading zeros (and in lower case); the tool keeps them as PlayFab's
 APIs write them (upper case, no padding), which is also what `AuthenticateSessionTicket` answers for the claim.
