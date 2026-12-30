@@ -22,6 +22,7 @@ import {
   NameTakenError,
   RenameCooldownError,
   cooldownUntil,
+  ORDER_HELD_MS,
   ORDER_PENDING_MS,
   PLAYER_ENTITY,
   PRIVACY_PRUNE_BATCH,
@@ -4392,9 +4393,12 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
           // Under the player's lock: two checkouts at once count each other.
           const held = await client.query(
             `SELECT COALESCE(SUM(quantity), 0)::bigint AS n FROM ${ordersTable} WHERE owner_id = $1 AND player_id = $2 AND product = $3
-               AND (state IN ('paid', 'granted', 'refunded') OR state = 'pending' AND (created_at > $4 OR provider = ANY($6::text[])))
+               AND (state IN ('paid', 'granted', 'refunded') OR state = 'pending' AND (created_at > $4 OR created_at > $7 AND provider = ANY($6::text[])))
                AND ($5::text IS NULL OR generation = $5::text)`,
-            [ownerId, playerId, order.product, new Date(Date.parse(at) - ORDER_PENDING_MS).toISOString(), generation ?? null, [...(options.heldProviders ?? [])]]
+            [
+              ownerId, playerId, order.product, new Date(Date.parse(at) - ORDER_PENDING_MS).toISOString(), generation ?? null,
+              [...(options.heldProviders ?? [])], new Date(Date.parse(at) - ORDER_HELD_MS).toISOString(),
+            ]
           );
           if (Number(held.rows[0].n) + order.quantity > options.productLimit) return { ok: false, reason: "product_limit", limit: options.productLimit };
         }
@@ -4463,17 +4467,23 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
       );
       return (result.rowCount ?? 0) > 0;
     },
-    async fulfillmentsDue(at, leaseUntil, limit) {
-      // Taken and moved on in one statement; rows another instance is taking are skipped, not waited for.
+    async fulfillmentsDue(at, leaseUntil, limit, options = {}) {
+      // Taken and moved on in one statement; rows another instance is taking are skipped, not waited for. The due time is
+      // checked again on the locked row: one another instance took since the places were counted is no longer due.
       const result = await pool.query(
         `UPDATE ${ordersTable} AS o SET fulfill_due_at = $2
-         FROM (SELECT owner_id, id FROM ${ordersTable} WHERE fulfill_due_at IS NOT NULL AND fulfill_due_at <= $1
-               ORDER BY created_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) AS due
+         FROM (SELECT d.owner_id, d.id FROM ${ordersTable} AS d
+               JOIN (SELECT owner_id, id, ROW_NUMBER() OVER (PARTITION BY owner_id ORDER BY fulfill_due_at, created_at, id) AS place
+                     FROM ${ordersTable} WHERE fulfill_due_at IS NOT NULL AND fulfill_due_at <= $1
+                       AND ($5::text[] IS NULL OR provider = ANY($5::text[])) AND provider <> ALL($6::text[])) AS p
+                 ON p.owner_id = d.owner_id AND p.id = d.id AND p.place <= $4
+               WHERE d.fulfill_due_at <= $1
+               ORDER BY d.fulfill_due_at, d.created_at, d.id LIMIT $3 FOR UPDATE OF d SKIP LOCKED) AS due
          WHERE o.owner_id = due.owner_id AND o.id = due.id
          RETURNING o.owner_id, o.player_id, o.id, o.provider, o.created_at, o.fulfill_receipt`,
-        [at, leaseUntil, limit]
+        [at, leaseUntil, limit, options.perOwner ?? limit, options.only ? [...options.only] : null, [...(options.except ?? [])]]
       );
-      // RETURNING gives no order: oldest first, as promised.
+      // RETURNING gives no order.
       return (result.rows as { owner_id: string; player_id: string; id: string; provider: string; created_at: Date; fulfill_receipt: string }[])
         .map((row) => ({
           ownerId: row.owner_id,

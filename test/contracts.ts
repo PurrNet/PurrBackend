@@ -4895,6 +4895,27 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     assert.deepEqual(await s.inventory.fulfillmentsDue(at(59), at(60), 10), []);
   });
 
+  test(`${name}: what stores are owed is taken by when it was due, a few per owner, and by provider`, async () => {
+    // Taken by the order's age, a project's old checkouts that could never be closed kept every newer delivery waiting.
+    const s = await ready();
+    const other = "project:p2:scope:production";
+    const make = async (owner: string, provider: string, created: number, due: number) => {
+      const o = order({ provider, createdAt: at(created) });
+      assert.ok((await apply(s, "p", [gems(1)], { order: o, generation: "" }, owner)).ok);
+      assert.equal(await s.inventory.setFulfillment(owner, "p", o.id, { receipt: `r-${o.id}`, dueAt: at(due) }), true);
+      return o.id;
+    };
+    const old = [await make(OWNER, "store", 0, 9), await make(OWNER, "store", 1, 9), await make(OWNER, "store", 2, 9)];
+    const waitedLonger = await make(other, "store", 8, 5);
+    const closing = await make(OWNER, "web", 0, 4);
+    const taken = async (limit: number, options: Parameters<InventoryStore["fulfillmentsDue"]>[3]) =>
+      (await s.inventory.fulfillmentsDue(at(10), at(30), limit, options)).map((d) => d.id).sort();
+    assert.deepEqual(await taken(1, { except: ["web"] }), [waitedLonger], "the longest due first, whatever the order's age");
+    assert.deepEqual(await taken(10, { except: ["web"], perOwner: 2 }), [old[0], old[1]].sort(), "at most so many of one owner");
+    assert.deepEqual(await taken(10, { only: ["web"] }), [closing]);
+    assert.deepEqual(await taken(10, {}), [old[2]], "the rest");
+  });
+
   test(`${name}: a store's transaction grants once: again by the same player answers that order, by anyone else nothing`, async () => {
     const s = await ready();
     const first = order({ transactionId: "tx-shared" });
@@ -5020,6 +5041,12 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     assert.deepEqual(await s.inventory.createOrder(OWNER, "p", pending({ provider: "store" }), daysLater), { ok: false, reason: "product_limit", limit: 1 });
     // Only the pending cap is on the clock: it does not count there any more.
     assert.ok((await s.inventory.createOrder(OWNER, "p", pending({ product: "other", provider: "web" }), { ...daysLater, productLimit: undefined, maxPending: 1 })).ok);
+    // Weeks later no store still takes the payment, so a checkout nobody ever heard of again holds it no longer; a
+    // payment that still came would be granted or kept as paid.
+    const weeksLater = { ...options, at: new Date(Date.parse(at(0)) + 21 * 24 * 3600_000).toISOString() };
+    const freed = pending({ provider: "store", createdAt: weeksLater.at });
+    assert.ok((await s.inventory.createOrder(OWNER, "p", freed, weeksLater)).ok);
+    await s.inventory.updateOrder(OWNER, "p", freed.id, { state: "failed" }, { at: weeksLater.at, generation: "" });
     // Ended by the store's word: its place is free.
     assert.ok(await s.inventory.updateOrder(OWNER, "p", web.id, { state: "failed" }, { at: daysLater.at, generation: "" }));
     assert.ok((await s.inventory.createOrder(OWNER, "p", pending({ provider: "store" }), daysLater)).ok);

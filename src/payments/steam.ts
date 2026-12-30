@@ -285,6 +285,15 @@ function paymentOf(params: Record<string, unknown>, product: PaymentProduct, ord
   return payment;
 }
 
+/** How Steam says an order stands: paid, still open (Init, or Approved: FinalizeTxn did not take), or never to be paid. */
+function standingOf(params: Record<string, unknown>, product: PaymentProduct, orderId: string, s: SteamSettings): VerifiedPayment | "pending" | "failed" {
+  if (params.status === "Succeeded") return paymentOf(params, product, orderId, s);
+  if (params.status === "Init" || params.status === "Approved") return "pending";
+  // An order of ours that Steam failed or already took back is never granted.
+  if (typeof params.status === "string" && UNPAID_STATUSES.has(params.status)) return "failed";
+  throw unavailable("Steam answered something unexpected");
+}
+
 // ---------------------------------------------------------------------------
 
 export const steamProvider: PaymentProvider = {
@@ -432,20 +441,17 @@ export const steamProvider: PaymentProvider = {
       readMicroTxn(await post(ctx, s, `/${microTxn(s)}/FinalizeTxn/v2/`, { orderid: orderId, appid: s.appId }));
       params = await queryTxn(ctx, s, orderId);
     }
-    switch (params.status) {
-      case "Succeeded":
-        return paymentOf(params, order.product, order.id, s);
-      // Not answered yet. The client's "not authorized" (the player closed the overlay) ends it; its "authorized"
-      // changes nothing, since Steam says it is not approved.
-      case "Init":
-        return input.authorized === false ? "failed" : "pending";
-      // Approved still: FinalizeTxn did not take (Steam's error); a later finish tries again.
-      case "Approved":
-        return "pending";
-    }
-    // A pending order of ours that Steam failed or already took back is never granted.
-    if (typeof params.status === "string" && UNPAID_STATUSES.has(params.status)) return "failed";
-    throw unavailable("Steam answered something unexpected");
+    // Not answered yet. The client's "not authorized" (the player closed the overlay) ends it; its "authorized"
+    // changes nothing, since Steam says it is not approved.
+    if (params.status === "Init" && input.authorized === false) return "failed";
+    return standingOf(params, order.product, order.id, s);
+  },
+  // QueryTxn alone: it never captures, so an order Steam did not charge stays uncharged.
+  async settle(ctx, order) {
+    const s = settingsOf(ctx);
+    const orderId = steamOrderId(order.id);
+    if (order.storeRef !== orderId) return "failed";
+    return standingOf(await queryTxn(ctx, s, orderId), order.product, order.id, s);
   },
   async testSettings(ctx) {
     let s: SteamSettings;

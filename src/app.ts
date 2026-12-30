@@ -995,6 +995,14 @@ const FULFILL_LEASE_MS = 5 * 60_000;
 const FULFILL_WINDOW_MS = 3 * 24 * 60 * 60_000;
 /** How long after a store said a payment has begun on an old checkout (`PaymentProvider.abandon`) it is asked again. */
 const ABANDON_RETRY_MS = 24 * 60 * 60_000;
+/** How old an unpaid checkout is given up on: past the longest a store's page still takes a payment (Xsolla: 14 days). */
+const ABANDON_WINDOW_MS = 15 * 24 * 60 * 60_000;
+/** How long after its checkout an order the store says is still unpaid is asked about (`settleOrder`). */
+const SETTLE_WINDOW_MS = 24 * 60 * 60_000;
+/** Orders one pass of the sweep takes, how many of them one project's, and how many it asks stores about at once. */
+const SWEEP_ORDERS = 40;
+const SWEEP_ORDERS_PER_OWNER = 10;
+const SWEEP_AT_ONCE = 8;
 /** Tries of a payment settings save that lost the race to another (each runs the store's setup again). */
 const PAYMENT_SAVE_ATTEMPTS = 3;
 /** Player exports built at once on one instance (`exportPlayer`): each may hold about a hundred megabytes. */
@@ -8506,11 +8514,99 @@ export function createApp(deps: AppDeps): App {
     fulfillmentsRunning = true;
     try {
       const at = now().getTime();
-      const due = await inventoryBase.fulfillmentsDue(new Date(at).toISOString(), new Date(at + FULFILL_LEASE_MS).toISOString(), 20);
-      for (const owed of due) await retryFulfillment(owed, at);
-      return due.length;
+      // Closing old checkouts waits for nothing and can be slow (a store that is down), so it is a pass of its own beside
+      // what money hangs on: deliveries, and orders a store may have been paid for.
+      const closers = paymentProviders.filter((p) => p.abandon).map((p) => p.id);
+      const passes = await Promise.all([sweepOwed(at, { except: closers }), sweepOwed(at, { only: closers })]);
+      return passes[0] + passes[1];
     } finally {
       fulfillmentsRunning = false;
+    }
+  }
+
+  async function sweepOwed(at: number, which: { only?: string[]; except?: string[] }): Promise<number> {
+    const due = await inventoryBase.fulfillmentsDue(new Date(at).toISOString(), new Date(at + FULFILL_LEASE_MS).toISOString(), SWEEP_ORDERS, {
+      perOwner: SWEEP_ORDERS_PER_OWNER,
+      ...which,
+    });
+    // A few at once: one store that answers slowly must not use up the leases of the rest.
+    for (let i = 0; i < due.length; i += SWEEP_AT_ONCE) await Promise.all(due.slice(i, i + SWEEP_AT_ONCE).map((owed) => retryFulfillment(owed, at)));
+    return due.length;
+  }
+
+  /** What the sweep needs to ask a store about an order it let `finish` capture (`PaymentProvider.settle`): kept before it does. */
+  function owedSettle(ownerId: string, orderId: string): { receipt: string; dueAt: string } {
+    const sealed = sealText(requirePayments(), settleContext(ownerId, orderId), "settle");
+    return { receipt: sealed, dueAt: new Date(now().getTime() + FULFILL_LEASE_MS).toISOString() };
+  }
+
+  function settleContext(ownerId: string, orderId: string): string {
+    return `purr-payments\n${ownerId}\n${orderId}\nsettle`;
+  }
+
+  /**
+   * Runs work of ours for a player outside any request, as a server's: its writes carry a fence and are checked after,
+   * exactly as a request's are, so nothing lands on an account deleted meanwhile.
+   */
+  async function asBackend<T>(project: ProjectContext, playerId: string, work: () => Promise<T>): Promise<T> {
+    const request = new Request("http://backend.internal/sweep");
+    const trace: RequestTrace = {
+      request,
+      writeId: randomBytes(16).toString("hex"),
+      subjects: [{ project, playerId, actor: "server" }],
+      touched: [],
+      deleting: false,
+      wrote: false,
+      admitted: new Set(),
+      releases: [],
+      deletionSeen: new Map(),
+    };
+    try {
+      return await traces.run(trace, work);
+    } finally {
+      await writtenAfterDeletion(request, trace);
+    }
+  }
+
+  /**
+   * An order whose money the store may have taken without our hearing how it went (`finish` captured, then failed): the
+   * store is asked, and one it says is paid is granted, or kept as `paid`, whatever the project switched off since. Asked
+   * again later while the store does not say, and given up once it could not still be taken.
+   */
+  async function settleOrder(owed: OwedFulfillment, provider: PaymentProvider, project: ProjectContext, at: number): Promise<void> {
+    const { ownerId, playerId, id } = owed;
+    const clear = () => inventoryBase.setFulfillment(ownerId, playerId, id, null);
+    const settle = provider.settle;
+    const order = await inventoryBase.findOrder(ownerId, { id }, new Date(at).toISOString());
+    if (!settle || !order || (order.state !== "pending" && order.state !== "failed")) {
+      await clear();
+      return;
+    }
+    const setup = await paymentSetupOf(ownerId, provider);
+    let outcome: VerifiedPayment | "pending" | "failed" | "unheard" = "unheard";
+    if (setup) {
+      const { catalog } = await itemCatalogOf(ownerId);
+      const product = (catalog.products ?? []).find((p) => p.id === order.product);
+      const sold: PaymentProduct = product ? paymentProductOf(product, provider.id) : { id: order.product, title: order.product, store: {} };
+      const ctx = providerContext(project.scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets });
+      try {
+        outcome = await settle(ctx, { id, storeRef: order.storeRef, product: sold });
+      } catch {
+        console.error(`[backend] payment provider ${provider.id} could not say how an order went; asked again later`);
+      }
+    }
+    if (typeof outcome === "object") {
+      const payment = outcome;
+      await asBackend(project, playerId, () => completePurchase({ project, playerId, entityId: PLAYER_ENTITY, actor: "server" }, order, provider, payment));
+      await clear();
+    } else if (outcome === "failed") {
+      await asBackend(project, playerId, () => inventory.updateOrder(ownerId, playerId, id, { state: "failed" }, { at: new Date(at).toISOString() }));
+      await clear();
+    } else if (Date.parse(owed.createdAt) < at - (outcome === "pending" ? SETTLE_WINDOW_MS : FULFILL_WINDOW_MS)) {
+      if (outcome === "unheard") console.error(`[backend] payment provider ${provider.id} never said how an order of ${ownerId} went; given up`);
+      await clear();
+    } else {
+      await inventoryBase.setFulfillment(ownerId, playerId, id, { receipt: owed.receipt, dueAt: new Date(at + FULFILL_RETRY_MS).toISOString() });
     }
   }
 
@@ -8536,24 +8632,29 @@ export function createApp(deps: AppDeps): App {
     const { ownerId, playerId, id } = owed;
     const when = new Date(at).toISOString();
     const again = (inMs: number) => inventoryBase.setFulfillment(ownerId, playerId, id, { receipt: owed.receipt, dueAt: new Date(at + inMs).toISOString() });
+    const age = at - Date.parse(owed.createdAt);
     try {
       const order = await inventoryBase.findOrder(ownerId, { id }, when);
       // Read at `when`, a pending order this old says failed; anything else was heard of already.
       if (order && (order.state === "pending" || order.state === "failed")) {
-        const setup = await paymentSetupOf(ownerId, provider);
-        if (!setup || !provider.abandon) throw new Error("no settings");
-        const ref = openText(paymentsKey as Buffer, abandonContext(ownerId, id), owed.receipt);
-        const answer = await provider.abandon(providerContext(scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets }), ref);
-        if (answer !== "ended") {
-          await again(ABANDON_RETRY_MS);
-          return;
+        // Without settings nobody can ask the store, nor hear from it; and past the window its page takes no payment. A
+        // payment heard even then is still granted or kept as paid.
+        const setup = age > ABANDON_WINDOW_MS ? null : await paymentSetupOf(ownerId, provider);
+        if (setup && provider.abandon) {
+          const ref = openText(paymentsKey as Buffer, abandonContext(ownerId, id), owed.receipt);
+          const answer = await provider.abandon(providerContext(scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets }), ref);
+          if (answer !== "ended") {
+            await again(ABANDON_RETRY_MS);
+            return;
+          }
         }
         await inventoryBase.updateOrder(ownerId, playerId, id, { state: "failed" }, { at: when });
       }
       await inventoryBase.setFulfillment(ownerId, playerId, id, null);
     } catch (err) {
       console.error(`[backend] payment provider ${provider.id} could not close an old checkout; asked again later:`, err instanceof Error ? err.name : "error");
-      await again(FULFILL_RETRY_MS).catch(() => false);
+      // Twice as long after each failure: half an hour, then up to a day.
+      await again(Math.min(ABANDON_RETRY_MS, Math.max(FULFILL_RETRY_MS, age - ORDER_PENDING_MS))).catch(() => false);
     }
   }
 
@@ -8561,6 +8662,19 @@ export function createApp(deps: AppDeps): App {
     const provider = paymentProviders.find((p) => p.id === owed.provider);
     const scoped = OWNER_RE.exec(owed.ownerId);
     if (provider?.abandon && scoped) return closeAbandoned(owed, provider, scoped[2], at);
+    if (provider?.settle && scoped) {
+      try {
+        return await settleOrder(owed, provider, { projectId: scoped[1], scope: scoped[2], ownerId: owed.ownerId }, at);
+      } catch (err) {
+        // Due again once the lease runs out, unless the refusal is for good (the transaction was refunded or is another
+        // order's). Never the store's or the player's anything in the log.
+        const code = err instanceof HttpError ? String(err.extra.code) : null;
+        const forGood = err instanceof HttpError && err.status < 500 && !RETRYABLE_WEBHOOK_CODES.has(String(code));
+        console.error(`[backend] an order ${provider.id} may have been paid for could not be settled${forGood ? "" : "; tried again"}:`, code ?? (err instanceof Error ? err.name : "error"));
+        if (forGood) await inventoryBase.setFulfillment(owed.ownerId, owed.playerId, owed.id, null).catch(() => false);
+        return;
+      }
+    }
     const fulfill = provider?.fulfill;
     const owner = OWNER_RE.exec(owed.ownerId);
     const clear = () => inventoryBase.setFulfillment(owed.ownerId, owed.playerId, owed.id, null);
@@ -8905,7 +9019,16 @@ export function createApp(deps: AppDeps): App {
         });
       }
     }
-    const outcome = await callStore(provider, () => finish(ctx, { id: order.id, storeRef: order.storeRef, product: paymentProductOf(product, provider.id) }, body));
+    // Kept before the store may take the money, cleared once we know how it went: whatever stops us in between, the sweep
+    // asks the store (`settleOrder`).
+    if (provider.settle) await inventory.setFulfillment(owner, subject.playerId, order.id, owedSettle(owner, order.id));
+    const settled = async () => {
+      // Should this fail, the sweep finds the order settled and clears it.
+      if (provider.settle) await inventory.setFulfillment(owner, subject.playerId, order.id, null).catch(() => false);
+    };
+    // A refusal here clears nothing: an earlier finish of the same order may be the one that captured.
+    const outcome = await callStore(provider, () => finish.call(provider, ctx, { id: order.id, storeRef: order.storeRef, product: paymentProductOf(product, provider.id) }, body));
+    if (outcome === "failed") await settled();
     // Too late to wait for: anything but paid leaves it as it reads.
     if (late && (outcome === "pending" || outcome === "failed")) return json({ order: orderResponse(order) });
     if (outcome === "pending") throw new HttpError(402, "The store has not confirmed the payment yet: finish again in a moment", { code: "payment_pending" });
@@ -8913,7 +9036,9 @@ export function createApp(deps: AppDeps): App {
       const failed = await inventory.updateOrder(owner, subject.playerId, order.id, { state: "failed" }, { at: now().toISOString() });
       return json({ order: orderResponse(failed ?? order) });
     }
-    return orderAnswer(await completePurchase(subject, order, provider, outcome));
+    const completed = await completePurchase(subject, order, provider, outcome);
+    await settled();
+    return orderAnswer(completed);
   }
 
   /** Starts a checkout: a pending order, then the store's checkout; what the client does next comes back with it. */

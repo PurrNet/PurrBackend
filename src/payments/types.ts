@@ -283,6 +283,13 @@ export interface PaymentProvider {
     input: Readonly<Record<string, unknown>>
   ): Promise<VerifiedPayment | "pending" | "failed">;
   /**
+   * With `finish`, for a store that takes the money when `finish` asks it to and tells nobody else (Steam): asks how the
+   * order stands, changing nothing. The app keeps every order it lets `finish` capture until it knows how that went; one
+   * it does not know of (our failure, a deploy, a lost answer) its sweep asks about here. "pending": not paid, may still
+   * be; "failed": never will be. Throws `PaymentError` (or anything) when the store did not say.
+   */
+  settle?(ctx: ProviderContext, order: { id: string; storeRef: string | null; product: PaymentProduct }): Promise<VerifiedPayment | "pending" | "failed">;
+  /**
    * Checkout flow, for a store that never says a page was left unpaid (Xsolla): closes the checkout at the store, so
    * nobody can pay on it any more. `ref` is the checkout's `abandonRef`. "ended": the store said it is closed and unpaid,
    * the only answer that frees its place in a product's limit; "open": a payment has begun on it. Called by the app's

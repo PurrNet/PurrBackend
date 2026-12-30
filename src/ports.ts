@@ -1831,6 +1831,11 @@ export interface OrderCompletion {
 /** Pending orders one player may have at a time, and how long one stays pending. */
 export const MAX_PENDING_ORDERS = 10;
 export const ORDER_PENDING_MS = 24 * 60 * 60_000;
+/**
+ * The longest an order nobody heard of again keeps its place in a product's limit: past the longest a store's page takes
+ * a payment (Xsolla's token: 14 days) and the days a store keeps sending its notification (Stripe: three).
+ */
+export const ORDER_HELD_MS = 20 * 24 * 60 * 60_000;
 
 export type OrderCreateResult =
   | { ok: true; order: PaymentOrder }
@@ -2447,10 +2452,11 @@ export interface InventoryStore {
    * of this generation may be pending and younger than `ORDER_PENDING_MS` at `at`, counted in the same step. With
    * `productLimit`, the player's orders of the same product that count toward it (paid, granted, refunded) plus those still
    * pending must leave room for this one, or `product_limit`: nobody is sent to pay for what they could not receive.
-   * A pending order counts toward the product's limit while younger than `ORDER_PENDING_MS`, and at any age when its
-   * provider is in `heldProviders`: a store that takes the payment on its own page and tells us later (Stripe, Xsolla)
-   * may confirm it days after, so its place is kept until the store says it ended (`updateOrder` to `failed`) or it is
-   * paid, never released on our clock alone. `maxPending` stays on the clock.
+   * A pending order counts toward the product's limit while younger than `ORDER_PENDING_MS`, and up to `ORDER_HELD_MS`
+   * when its provider is in `heldProviders`: a store that takes the payment on its own page and tells us later (Stripe,
+   * Xsolla) may confirm it days after, so its place is kept until the store says it ended (`updateOrder` to `failed`),
+   * it is paid, or no store would still take the payment. One that came even then is granted or kept as `paid`.
+   * `maxPending` stays on the clock.
    */
   createOrder(
     ownerId: string,
@@ -2495,10 +2501,17 @@ export interface InventoryStore {
   setFulfillment(ownerId: string, playerId: string, id: string, fulfillment: { receipt: string; dueAt: string } | null, fence?: WriteFence): Promise<boolean>;
   /**
    * Takes up to `limit` orders whose store is still owed its word (`setFulfillment`) and due at `at` or before, of every
-   * owner, the oldest order first, and moves each one's due time to `leaseUntil` in the same step, so no two instances
-   * try one at once. Read across owners like `pendingObjects`, for the sweep alone (`App.retryFulfillments`).
+   * owner, the longest due first, and moves each one's due time to `leaseUntil` in the same step, so no two instances
+   * try one at once. At most `perOwner` of one owner (all when left out), so one project's never keep the others'
+   * waiting; `only` these providers' orders, or all `except` these. Read across owners like `pendingObjects`, for the
+   * sweep alone (`App.retryFulfillments`).
    */
-  fulfillmentsDue(at: string, leaseUntil: string, limit: number): Promise<OwedFulfillment[]>;
+  fulfillmentsDue(
+    at: string,
+    leaseUntil: string,
+    limit: number,
+    options?: { perOwner?: number; only?: readonly string[]; except?: readonly string[] }
+  ): Promise<OwedFulfillment[]>;
   /**
    * The owner's order with exactly this id, or of exactly this provider and transaction id, or null. A read across the
    * players of one owner by exact key, like `findTrade`: a webhook finds whose order it is (`playerId`) before acting

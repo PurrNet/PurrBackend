@@ -335,6 +335,22 @@ test("finishing twice answers the same payment and never finalizes twice", async
   assert.equal(steam.requests.filter((r) => r.url.includes("/FinalizeTxn/")).length, finalizes);
 });
 
+test("settle only asks Steam how the order stands: it never finalizes, so it never charges anyone", async () => {
+  const steam = fakeSteam();
+  const ctx = context(steam.http);
+  const { storeRef } = await steamProvider.checkout!(ctx, order());
+  const asked = finishOrder(storeRef!);
+  assert.equal(await steamProvider.settle!(ctx, asked), "pending");
+  steam.approve(storeRef!);
+  assert.equal(await steamProvider.settle!(ctx, asked), "pending", "approved, not captured: still not paid");
+  assert.ok(!steam.requests.some((r) => r.url.includes("FinalizeTxn")));
+  const paid = await steamProvider.finish!(ctx, asked, {});
+  assert.deepEqual(await steamProvider.settle!(ctx, asked), paid, "captured: the same payment finish answers");
+  steam.deny(storeRef!);
+  assert.equal(await steamProvider.settle!(ctx, asked), "failed");
+  assert.equal(await steamProvider.settle!(ctx, finishOrder(null)), "failed", "never started on Steam");
+});
+
 test("a FinalizeTxn that Steam already committed (error 6) still reads as paid", async () => {
   const steam = fakeSteam();
   const ctx = context(steam.http);

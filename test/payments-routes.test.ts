@@ -1352,6 +1352,137 @@ test("an abandoned web checkout gives its place back once the store has closed i
   assert.equal(again.status, 200, again.text);
 });
 
+test("a checkout that can never be closed is given up on: its store's settings are gone, or its page is long dead", async () => {
+  let at = Date.parse("2026-12-10T12:00:00.000Z");
+  const { app } = setup({ now: () => new Date(at) });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const checkout = async () => (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "starter" } })).body;
+  await checkout();
+  try {
+    webAbandon = "down";
+    let asked = 0;
+    for (let day = 0; day < 20; day++) {
+      at += 24 * 60 * 60 * 1000;
+      asked += await app.retryFulfillments();
+    }
+    assert.ok(asked >= 10 && asked <= 16, `asked about once a day, then no more: ${asked}`);
+    assert.equal((await checkout()).order?.state, "pending", "its place is free again");
+  } finally {
+    webAbandon = "ended";
+  }
+});
+
+/**
+ * A store that takes the money when we ask it to (Steam): `finish` captures, `settle` only looks. `capture` decides
+ * what the store does; what it took is in `captured`.
+ */
+const captured = new Map<string, string>();
+let captureThen: "answer" | "die" = "answer";
+const captureStore: PaymentProvider = {
+  id: "fake-capture",
+  title: "Fake capture store",
+  flow: "checkout",
+  platforms: ["desktop"],
+  settings: [],
+  productSchema: { type: "object", additionalProperties: false, properties: {} },
+  validateProduct: () => [],
+  async checkout(_ctx, order) {
+    return { next: { type: "steam_overlay" }, storeRef: `cap_${order.id}` };
+  },
+  async finish(ctx, order) {
+    captured.set(order.id, `tx_${order.id}`);
+    if (captureThen === "die") throw new Error("the connection broke after the store took the money");
+    return this.settle!(ctx, order);
+  },
+  async settle(_ctx, order) {
+    const transactionId = captured.get(order.id);
+    return transactionId ? { transactionId, orderId: order.id, sandbox: false, quantity: 1, paid: { amount: 199, currency: "USD" } } : "pending";
+  },
+};
+async function captureSetup(options: Parameters<typeof setup>[0] = {}) {
+  let at = Date.parse("2026-12-10T12:00:00.000Z");
+  const made = setup({ ...options, now: () => new Date(at), providers: [captureStore] });
+  const { app } = made;
+  const catalog = { ...CATALOG, products: CATALOG.products.map((p) => ({ ...p, stores: { "fake-capture": {} } })) };
+  assert.equal((await call(app, "PUT", "/api/admin/items", { key: ADMIN, scope: "editor", body: catalog })).status, 200);
+  assert.equal((await call(app, "PUT", "/api/admin/payments/fake-capture", { key: ADMIN, scope: "editor", body: { enabled: true } })).status, 200);
+  const alice = await signIn(app, "alice");
+  const started = await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-capture", product: "starter" } });
+  assert.equal(started.status, 200, started.text);
+  const id = started.body.order.id as string;
+  return {
+    ...made,
+    alice,
+    id,
+    later: (ms: number) => void (at += ms),
+    finish: () => call(app, "POST", `/api/player/purchases/${id}/finish`, { session: alice.session, scope: "editor", body: {} }),
+    state: async () => (await call(app, "GET", `${alice.server}/purchases`, { key: SECRET, scope: "editor" })).body.orders.find((o: any) => o.id === id)?.state,
+  };
+}
+
+test("money a store took just before we failed is granted by the sweep, once, without the client", async () => {
+  for (const failure of ["the store's answer is lost", "our database is down"] as const) {
+    captured.clear();
+    let down = false;
+    const s = await captureSetup({
+      wrapInventory: (store) => ({
+        ...store,
+        apply: async (...args) => {
+          if (down && args[3].completeOrder) throw new Error("the database went away");
+          return store.apply(...args);
+        },
+      }),
+    });
+    captureThen = failure === "the store's answer is lost" ? "die" : "answer";
+    down = failure === "our database is down";
+    assert.ok((await s.finish()).status >= 500, failure);
+    captureThen = "answer";
+    down = false;
+    assert.equal(await s.state(), "pending");
+    assert.equal(await s.app.retryFulfillments(), 0, "the request's own try comes first");
+    s.later(6 * 60_000);
+    assert.equal(await s.app.retryFulfillments(), 1, failure);
+    assert.deepEqual([await s.state(), await gemsOf(s.app, s.alice)], ["granted", 100], failure);
+    s.later(60 * 60_000);
+    assert.equal(await s.app.retryFulfillments(), 0, "and never again");
+  }
+});
+
+test("a finish that went through owes the sweep nothing, and one the store never charged is left as it is", async () => {
+  captured.clear();
+  const done = await captureSetup();
+  assert.equal((await done.finish()).body.order.state, "granted");
+  done.later(6 * 60_000);
+  assert.equal(await done.app.retryFulfillments(), 0);
+
+  const lost = await captureSetup();
+  captureThen = "die";
+  assert.ok((await lost.finish()).status >= 500);
+  captureThen = "answer";
+  captured.clear();
+  let asked = 0;
+  for (let i = 0; i < 10; i++) {
+    lost.later(12 * 60 * 60_000);
+    asked += await lost.app.retryFulfillments();
+  }
+  assert.ok(asked >= 1 && asked <= 6, `given up on after a few days: ${asked}`);
+  assert.deepEqual([await lost.state(), await gemsOf(lost.app, lost.alice)], ["failed", 0]);
+});
+
+test("money taken by a store for an account deleted meanwhile grants nothing to the id's next account", async () => {
+  captured.clear();
+  const s = await captureSetup();
+  captureThen = "die";
+  await s.finish();
+  captureThen = "answer";
+  assert.equal((await call(s.app, "DELETE", "/api/player", { session: s.alice.session, scope: "editor" })).status, 200);
+  const again = await signIn(s.app, "alice");
+  s.later(6 * 60_000);
+  assert.equal(await s.app.retryFulfillments(), 0);
+  assert.equal(await gemsOf(s.app, again), 0);
+});
+
 test("a web checkout that was paid is never closed at the store", async () => {
   abandoned.length = 0;
   let at = Date.parse("2026-12-10T12:00:00.000Z");

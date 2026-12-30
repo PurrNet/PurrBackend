@@ -92,6 +92,7 @@ import {
   MAX_INVENTORY_HISTORY,
   MAX_RECEIVED_OFFERS,
   MAX_SETTLED_OFFERS_KEPT,
+  ORDER_HELD_MS,
   ORDER_PENDING_MS,
   TRADE_KEEP_DAYS,
 } from "../ports.ts";
@@ -3099,14 +3100,20 @@ export function createSqliteInventoryStore(
   );
   const takeFulfillments = db.prepare(
     `UPDATE player_orders SET fulfill_due_at = $lease
-     WHERE (owner_id, id) IN (SELECT owner_id, id FROM player_orders WHERE fulfill_due_at IS NOT NULL AND fulfill_due_at <= $at
-                              ORDER BY created_at, id LIMIT $limit)
+     WHERE (owner_id, id) IN (
+       SELECT owner_id, id FROM (
+         SELECT owner_id, id, fulfill_due_at AS due, created_at,
+                ROW_NUMBER() OVER (PARTITION BY owner_id ORDER BY fulfill_due_at, created_at, id) AS place
+         FROM player_orders WHERE fulfill_due_at IS NOT NULL AND fulfill_due_at <= $at
+           AND ($only IS NULL OR provider IN (SELECT value FROM json_each($only)))
+           AND provider NOT IN (SELECT value FROM json_each($except)))
+       WHERE place <= $perOwner ORDER BY due, created_at, id LIMIT $limit)
      RETURNING owner_id, player_id, id, provider, created_at, fulfill_receipt`
   );
   // A product's orders that hold or may still hold a purchase: bought (counted toward its limit) or still waiting.
   const sumBoughtOrWaiting = db.prepare(
     `SELECT COALESCE(SUM(quantity), 0) AS n FROM player_orders WHERE owner_id = $owner AND player_id = $player AND product = $product
-       AND (state IN ('paid', 'granted', 'refunded') OR state = 'pending' AND (created_at > $cutoff OR provider IN (SELECT value FROM json_each($held))))
+       AND (state IN ('paid', 'granted', 'refunded') OR state = 'pending' AND (created_at > $cutoff OR created_at > $heldCutoff AND provider IN (SELECT value FROM json_each($held))))
        AND ($generation IS NULL OR generation = $generation)`
   );
   const countPending = db.prepare(
@@ -3583,6 +3590,7 @@ export function createSqliteInventoryStore(
             player: playerId,
             product: order.product,
             cutoff,
+            heldCutoff: new Date(Date.parse(at) - ORDER_HELD_MS).toISOString(),
             held: JSON.stringify(options.heldProviders ?? []),
             generation: generation ?? null,
           }) as { n: number | bigint };
@@ -3647,8 +3655,15 @@ export function createSqliteInventoryStore(
       }).changes;
       return Number(changed) > 0;
     },
-    async fulfillmentsDue(at, leaseUntil, limit) {
-      const rows = takeFulfillments.all({ at, lease: leaseUntil, limit }) as {
+    async fulfillmentsDue(at, leaseUntil, limit, options = {}) {
+      const rows = takeFulfillments.all({
+        at,
+        lease: leaseUntil,
+        limit,
+        perOwner: options.perOwner ?? limit,
+        only: options.only ? JSON.stringify(options.only) : null,
+        except: JSON.stringify(options.except ?? []),
+      }) as {
         owner_id: string;
         player_id: string;
         id: string;
@@ -3656,7 +3671,7 @@ export function createSqliteInventoryStore(
         created_at: string;
         fulfill_receipt: string;
       }[];
-      // RETURNING gives no order: oldest first, as promised.
+      // RETURNING gives no order.
       return rows
         .map((row) => ({ ownerId: row.owner_id, playerId: row.player_id, id: row.id, provider: row.provider, createdAt: row.created_at, receipt: row.fulfill_receipt }))
         .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
@@ -4213,7 +4228,12 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
       if (options.productLimit !== undefined) {
         const held = orders
           .filter((o) => o.ownerId === ownerId && o.playerId === playerId && o.product === order.product && (generation === undefined || o.generation === generation))
-          .filter((o) => countsTowardLimit(o) || orderStateAt(o, when) === "pending" || (o.state === "pending" && (options.heldProviders ?? []).includes(o.provider)))
+          .filter(
+            (o) =>
+              countsTowardLimit(o) ||
+              orderStateAt(o, when) === "pending" ||
+              (o.state === "pending" && Date.parse(o.createdAt) + ORDER_HELD_MS > Date.parse(when) && (options.heldProviders ?? []).includes(o.provider))
+          )
           .reduce((sum, o) => sum + o.quantity, 0);
         if (held + order.quantity > options.productLimit) return { ok: false, reason: "product_limit", limit: options.productLimit };
       }
@@ -4267,8 +4287,8 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
       else owedFulfillments.delete(key);
       return true;
     },
-    async fulfillmentsDue(when, leaseUntil, limit) {
-      const due: OwedFulfillment[] = [];
+    async fulfillmentsDue(when, leaseUntil, limit, options = {}) {
+      const due: (OwedFulfillment & { dueAt: string })[] = [];
       for (const [key, owed] of owedFulfillments) {
         const [ownerId, id] = key.split("\n");
         // Part of the order: gone with it (an account's deletion), whatever removed it.
@@ -4277,12 +4297,21 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
           owedFulfillments.delete(key);
           continue;
         }
-        if (owed.dueAt <= when) due.push({ ownerId, playerId: order.playerId, id, provider: order.provider, createdAt: order.createdAt, receipt: owed.receipt });
+        if (options.only && !options.only.includes(order.provider)) continue;
+        if (options.except?.includes(order.provider)) continue;
+        if (owed.dueAt <= when) due.push({ ownerId, playerId: order.playerId, id, provider: order.provider, createdAt: order.createdAt, receipt: owed.receipt, dueAt: owed.dueAt });
       }
-      due.sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
-      const taken = due.slice(0, limit);
+      due.sort((a, b) => byteOrder(a.dueAt, b.dueAt) || byteOrder(a.createdAt, b.createdAt) || byteOrder(a.id, b.id));
+      const places = new Map<string, number>();
+      const taken = due
+        .filter((d) => {
+          const place = (places.get(d.ownerId) ?? 0) + 1;
+          places.set(d.ownerId, place);
+          return place <= (options.perOwner ?? limit);
+        })
+        .slice(0, limit);
       for (const t of taken) owedFulfillments.set(`${t.ownerId}\n${t.id}`, { receipt: t.receipt, dueAt: leaseUntil });
-      return taken;
+      return taken.map(({ dueAt: _dueAt, ...t }) => t);
     },
     async findOrder(ownerId, key, when) {
       const found = orders.find((o) => o.ownerId === ownerId && ("id" in key ? o.id === key.id : o.provider === key.provider && o.transactionId === key.transactionId));
