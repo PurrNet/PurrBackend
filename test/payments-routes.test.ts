@@ -37,6 +37,8 @@ const PUBLIC = "pk_pub_test";
 const SECRET = "sk_test";
 const ADMIN = "ak_test";
 const OTHER_ADMIN = "ak_other";
+const SUPPORT = "support_board";
+const SUPPORT_OF_PLAYER = "support_player";
 const KEY = Buffer.alloc(32, 9);
 const API_KEY = "SECRET-VALUE-0123456789";
 const noStorage: ObjectStorage = { describe: () => "none", put: async () => {}, get: async () => null, del: async () => {} };
@@ -163,6 +165,8 @@ function setup(
     now?: () => Date;
     /** While true, every answer of the identity service says the project's backend service lapsed (read-only). */
     lapsed?: { now: boolean };
+    /** The website's support grants resolve too (`SUPPORT`, `SUPPORT_OF_PLAYER`). */
+    support?: boolean;
     /** Another instance of the same deployment: the database the first one used. */
     db?: ReturnType<typeof openDatabase>;
     /** The operator's switches (`PaymentDeps.sales`). */
@@ -181,7 +185,18 @@ function setup(
   const app = createApp({
     ...(options.now ? { now: options.now } : {}),
     ...(options.analytics ? { analytics: options.analytics } : {}),
-    identity: lapsed
+    identity: options.support
+      ? {
+          ...identity,
+          // The website's support grants: one bound to no player, one bound to some player.
+          resolve: async (request, ...rest) => {
+            const support = request.apiKey === SUPPORT || request.apiKey === SUPPORT_OF_PLAYER;
+            const resolved = await identity.resolve(support ? { ...request, apiKey: SECRET } : request, ...rest);
+            if (!support || "status" in resolved) return resolved;
+            return { ...resolved, keyType: "support" as const, grantPlayer: request.apiKey === SUPPORT ? null : "someone" };
+          },
+        }
+      : lapsed
       ? {
           ...identity,
           resolve: async (...args) => {
@@ -1451,6 +1466,91 @@ test("a checkout opened in a store's sandbox never grants in production, whateve
   assert.equal((await notify(app, await webhookIdOf(app, "fake-web", "production"), [{ type: "paid", orderId, payment }])).status, 200);
   assert.equal((await call(app, "GET", `/api/player/purchases/${orderId}`, { session: alice.session })).body.order.state, "failed");
   assert.equal(await gemsOf(app, alice), 0);
+});
+
+test("the game's server lists the project's purchases across its players: by state, store, transaction or order, in pages", async (t) => {
+  t.after(() => (webAsked = undefined));
+  let at = Date.UTC(2026, 11, 1);
+  const { app } = setup({ now: () => new Date((at += 1000)) });
+  await configure(app);
+  await configure(app, "staging");
+  const [alice, bob] = [await signIn(app, "alice"), await signIn(app, "bob")];
+  webAsked = { sandbox: false, price: { amount: 499, currency: "USD" } };
+  const started = async (player: Player) =>
+    (await call(app, "POST", "/api/player/purchases/checkout", { session: player.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+  const wrong = await started(alice);
+  const payment: VerifiedPayment = { transactionId: "tx_wrong", orderId: wrong, sandbox: false, quantity: 1, charged: { price: { amount: 1, currency: "USD" }, items: null } };
+  assert.equal((await notify(app, await webhookIdOf(app, "fake-web"), [{ type: "paid", orderId: wrong, payment }])).status, 200);
+  const granted = (await redeem(app, bob, { tx: "rcpt" })).body.order.id as string;
+  const open = await started(bob);
+  assert.equal((await redeem(app, await signIn(app, "alice", "staging"), { tx: "elsewhere" })).status, 200);
+
+  const list = async (query = "", options: Options = {}) => call(app, "GET", `/api/server/purchases${query}`, { key: SECRET, scope: "editor", ...options });
+  const ids = async (query = "") => (await list(query)).body.orders.map((o: any) => o.id);
+  const all = await list();
+  assert.deepEqual([all.status, all.body.next], [200, null], JSON.stringify(all.body));
+  assert.deepEqual(all.body.orders.map((o: any) => [o.id, o.playerId, o.state, o.problem]), [
+    [open, bob.playerId, "pending", null],
+    [granted, bob.playerId, "granted", null],
+    [wrong, alice.playerId, "paid", "payment_mismatch"],
+  ]);
+  assert.deepEqual(all.body.orders[2].asked, webAsked);
+  assert.deepEqual(await ids("?state=paid"), [wrong]);
+  assert.deepEqual(await ids("?provider=fake-receipt"), [granted]);
+  assert.deepEqual(await ids("?transactionId=tx_wrong"), [wrong], "found without naming its store");
+  assert.deepEqual(await ids("?transactionId=elsewhere"), [], "another scope's");
+  assert.deepEqual([await ids(`?id=${open}`), await ids(`?id=ord_${"A".repeat(22)}`)], [[open], []]);
+
+  const first = await list("?limit=2");
+  assert.deepEqual(first.body.orders.map((o: any) => o.id), [open, granted]);
+  const second = await list(`?limit=2&before=${encodeURIComponent(first.body.next)}`);
+  assert.deepEqual([second.body.orders.map((o: any) => o.id), second.body.next], [[wrong], null]);
+  for (const [query, code] of [
+    ["?limit=0", "invalid_limit"], ["?limit=101", "invalid_limit"], ["?state=lost", "invalid_state"], ["?before=yesterday", "invalid_before"],
+    ["?id=1", "invalid_order_id"], ["?transactionId=%0a", "invalid_transaction_id"], ["?player=x", "unknown_parameter"],
+  ] as const) {
+    const refused = await list(query);
+    assert.deepEqual([refused.status, refused.body.code], [400, code], `${query} ${JSON.stringify(refused.body)}`);
+  }
+  assert.deepEqual((await list("?provider=nobody")).body.code, "unknown_provider");
+  assert.equal((await list("", { key: PUBLIC, session: alice.session })).body.code, "secret_key_required");
+  assert.equal((await call(app, "POST", "/api/server/purchases", { key: SECRET, scope: "editor", body: {} })).status, 405);
+});
+
+test("the dashboard lists purchases without saying whose they are, and can do nothing else with them", async (t) => {
+  t.after(() => (webAsked = undefined));
+  const { app } = setup({ support: true });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const { order } = (await redeem(app, alice, { tx: "rcpt" })).body;
+  const list = (key: string, query = "") => call(app, "GET", `/api/support/purchases${query}`, { key, scope: "editor" });
+  const shown = await list(SUPPORT);
+  assert.equal(shown.status, 200, shown.text);
+  assert.deepEqual(shown.body.orders, [{ ...order, problem: null, asked: null }]);
+  assert.ok(!shown.text.includes(alice.playerId) && !shown.text.includes("playerId"));
+  assert.deepEqual((await list(SUPPORT, "?state=paid")).body.orders, []);
+  assert.equal((await list(SUPPORT, `?id=${order.id}`)).body.orders.length, 1);
+  // A grant made for one player's view, or any key, opens nothing here; and the grant opens no other purchase route.
+  assert.equal((await list(SUPPORT_OF_PLAYER)).body.code, "grant_other_player");
+  for (const key of [PUBLIC, SECRET, ADMIN]) assert.equal((await list(key)).body.code, "support_grant_required");
+  for (const method of ["POST", "PUT", "DELETE"]) assert.equal((await call(app, method, "/api/support/purchases", { key: SUPPORT, scope: "editor", body: {} })).status, 405, method);
+  assert.equal((await call(app, "GET", `/api/support/purchases/${order.id}`, { key: SUPPORT, scope: "editor" })).status, 404);
+  for (const [method, path] of [["GET", "/api/server/purchases"], ["GET", `${alice.server}/purchases`], ["POST", `${alice.server}/purchases/${order.id}/refund`], ["POST", `${alice.server}/purchases/${order.id}/grant`]] as const) {
+    assert.equal((await call(app, method, path, { key: SUPPORT, scope: "editor", body: method === "POST" ? {} : undefined })).body.code, "secret_key_required", path);
+  }
+});
+
+test("an account's export says what each purchase asked for and why one still waits", async (t) => {
+  t.after(() => (webAsked = undefined));
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  webAsked = { sandbox: false, price: { amount: 499, currency: "USD" } };
+  const orderId = (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+  assert.equal((await notify(app, await webhookIdOf(app, "fake-web"), [{ type: "paid", orderId, payment: { transactionId: "t", orderId, sandbox: false, quantity: 1 } }])).status, 200);
+  const exported = await call(app, "GET", `${alice.server}/export`, { key: SECRET, scope: "editor" });
+  const [found] = exported.body.orders ?? exported.body.purchases ?? [];
+  assert.deepEqual([found?.id, found?.asked, found?.problem], [orderId, webAsked, "payment_mismatch"], exported.text.slice(0, 400));
 });
 
 test("an abandoned web checkout gives its place back once the store has closed its page, and never before", async () => {

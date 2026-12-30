@@ -258,6 +258,7 @@ test("a grant is refused on every route that is not its player's server route, a
     ["PUT", "/api/admin/events/analytics"],
     ["GET", "/api/admin/config-log"], ["GET", "/api/admin/payments"], ["GET", "/api/admin/items"], ["GET", "/api/admin/stats"],
     ["GET", `/api/support/players/${alice.playerId}/data`], ["GET", "/api/support/leaderboards/highscore"],
+    ["GET", "/api/support/purchases"], ["GET", "/api/server/purchases"],
     ["DELETE", `/api/erasure/players/${alice.playerId}`],
   ];
   for (const [method, path] of routes) {

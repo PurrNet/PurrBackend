@@ -143,7 +143,7 @@ import {
 } from "./policy.ts";
 import { cleanName, MAX_NAME_LENGTH, nameKey } from "./names.ts";
 import type { AnalyticsSink, BanStore, HostedComputeMonth, ResolveRequest, TelemetryExport } from "./ports.ts";
-import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSales, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
+import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, OrderFilter, OrderRecord, OrderState, PaymentOrder, PaymentSales, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
 import type { HostingLiveAlertStore, HostingNotice, HostingNoticeClaim, HostingNoticeStore, ProjectPurge } from "./ports.ts";
 import { MAX_PENDING_ORDERS, MAX_SCHEDULE_RUNS, ORDER_PENDING_MS } from "./ports.ts";
 import type { ScheduleRun, ScheduleState, ScheduleStore } from "./ports.ts";
@@ -4008,7 +4008,7 @@ export function createApp(deps: AppDeps): App {
     };
     const tradeCounts = await inventory.tradeCounts(project.ownerId, playerId);
     // Every payment order of theirs, newest first: what they bought, where, what it granted and what a refund left owed.
-    const orders = (await inventory.orders(project.ownerId, playerId, { at })).map(orderResponse);
+    const orders = (await inventory.ordersOf(project.ownerId, { at, playerId, limit: Number.MAX_SAFE_INTEGER })).map(studioOrder);
     // The names their entities hold in pools of unique names, and old names still kept for them after a rename.
     // Entities' names apart from the player's own: on a backend whose sign-in shares the stores' database both are in one
     // table, and the account's come from the sign-in either way.
@@ -8224,6 +8224,11 @@ export function createApp(deps: AppDeps): App {
   const MAX_ORDER_QUANTITY = 100;
   /** A store's transaction id, as stored: bounded, printable. */
   const TRANSACTION_ID_RE = /^[\x21-\x7e]{1,256}$/;
+  /** A page of the project's purchases (`projectPurchases`), and where the next one goes on: the last order shown. */
+  const MAX_PURCHASES_PAGE = 100;
+  const DEFAULT_PURCHASES_PAGE = 50;
+  const ORDER_CURSOR_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)~(ord_[A-Za-z0-9_-]{22})$/;
+  const ORDER_STATES: readonly OrderState[] = ["pending", "paid", "granted", "failed", "refunded"];
   /** A setting's longest value when its provider does not say. */
   const DEFAULT_SETTING_LENGTH = 512;
   const OWNER_RE = /^project:([A-Za-z0-9-]{1,64}):scope:([a-z0-9][a-z0-9._-]{0,63})$/;
@@ -9075,6 +9080,53 @@ export function createApp(deps: AppDeps): App {
     const completed = await completePurchase(subject, order, provider, outcome);
     await settled();
     return orderAnswer(completed);
+  }
+
+  /** A stored order as the studio reads it: with why a paid one waits and what its checkout asked for. */
+  function studioOrder({ playerId: _playerId, asked, ...order }: OrderRecord) {
+    return { ...orderResponse(order), asked: asked === null ? null : (JSON.parse(asked) as CheckoutAsked) };
+  }
+
+  /**
+   * The project's purchases across its players, newest first: `GET /api/server/purchases` for the game's server, and
+   * `GET /api/support/purchases` for the dashboard, which is never told whose an order is. Read only: a grant tried again
+   * or a refund is the server's, on the player's own route.
+   */
+  async function projectPurchases(request: Request, project: ProjectContext, actor: "server" | "support"): Promise<Response> {
+    if (request.method !== "GET") throw methodNotAllowed("GET");
+    requirePayments();
+    const query = queryOf(request, ["state", "provider", "transactionId", "id", "before", "limit"]);
+    const limit = integerParameter(query, "limit", { min: 1, max: MAX_PURCHASES_PAGE, fallback: DEFAULT_PURCHASES_PAGE, code: "invalid_limit" });
+    const given = (name: string) => query.get(name) ?? undefined;
+    const invalid = (field: string, code: string, message: string) => new HttpError(400, message, { code, field });
+    const state = ORDER_STATES.find((s) => s === given("state"));
+    if (given("state") !== undefined && !state) throw invalid("state", "invalid_state", `state must be one of ${ORDER_STATES.join(", ")}`);
+    const id = given("id");
+    if (id !== undefined && !ORDER_ID_RE.test(id)) throw invalid("id", "invalid_order_id", "id must be a purchase's id: ord_ and 22 characters");
+    const transactionId = given("transactionId");
+    if (transactionId !== undefined && !TRANSACTION_ID_RE.test(transactionId)) {
+      throw invalid("transactionId", "invalid_transaction_id", "transactionId must be the store's own id of the payment: 1 to 256 printable characters, no spaces");
+    }
+    const provider = given("provider") === undefined ? undefined : paymentProvider(given("provider")).id;
+    const before = given("before") === undefined ? undefined : ORDER_CURSOR_RE.exec(given("before") as string);
+    if (before === null) throw invalid("before", "invalid_before", "before must be the next value of the page before");
+    const filter: OrderFilter = {
+      at: now().toISOString(),
+      limit: limit + 1,
+      ...(id !== undefined ? { id } : {}),
+      ...(state ? { state } : {}),
+      ...(transactionId !== undefined ? { transactionId } : {}),
+      ...(before ? { before: { createdAt: before[1], id: before[2] } } : {}),
+    };
+    // A transaction is found by its store and id: every store is asked about when none is named.
+    const stores = provider !== undefined ? [provider] : transactionId !== undefined ? paymentProviders.map((p) => p.id) : [undefined];
+    const found = (await Promise.all(stores.map((of) => inventory.ordersOf(project.ownerId, { ...filter, ...(of !== undefined ? { provider: of } : {}) })))).flat();
+    const shown = found.slice(0, limit);
+    const last = shown.at(-1);
+    return json({
+      orders: shown.map((order) => ({ ...studioOrder(order), ...(actor === "server" ? { playerId: order.playerId } : {}) })),
+      next: found.length > limit && last ? `${last.createdAt}~${last.id}` : null,
+    });
   }
 
   /** Starts a checkout: a pending order, then the store's checkout; what the client does next comes back with it. */
@@ -13559,6 +13611,9 @@ export function createApp(deps: AppDeps): App {
     if (parts[0] === "api" && parts[1] === "support" && parts[2] === "leaderboards" && parts.length === 4) {
       return leaderboardPage(request, await requireSupportGrant(request), parts[3], "support");
     }
+    // The project's purchases across its players: for its server, and for the dashboard without saying whose they are.
+    if (path === "api/server/purchases") return projectPurchases(request, await requireSecretKey(request), "server");
+    if (path === "api/support/purchases") return projectPurchases(request, await requireSupportGrant(request), "support");
     // What an id is: /api/entities/<id> for a signed-in player (a budget of its own), /api/server/entities/<id> for a server.
     if (parts[0] === "api" && parts[1] === "entities" && parts.length === 3) {
       const { project, player } = await requirePlayer(request);
