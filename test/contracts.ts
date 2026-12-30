@@ -5244,7 +5244,7 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     assert.deepEqual([await left(), await s.inventory.dropOrder(OWNER, "p", o.id, {})], [[], false]);
     const paid = pending();
     await s.inventory.createOrder(OWNER, "p", paid, { at: at(0), maxPending: 10 });
-    await s.inventory.recordPayment(OWNER, "p", paid.id, { transactionId: "tx-kept", sandbox: false, paid: null }, { at: at(1) });
+    assert.ok((await s.inventory.recordPayment(OWNER, "p", paid.id, { transactionId: "tx-not-dropped", sandbox: false, paid: null }, { at: at(1) })).ok);
     assert.equal(await s.inventory.dropOrder(OWNER, "p", paid.id, {}), false);
     const ended = pending();
     await s.inventory.createOrder(OWNER, "p", ended, { at: at(0), maxPending: 10 });
