@@ -388,6 +388,12 @@ export interface Limits {
   tradeWritesPerMinute: number;
   /** Purchases a player redeems, starts or finishes per minute, on top of their budget. */
   purchasesPerMinute: number;
+  /** Checkouts started in a project per minute, all its players and scopes together: each one is a call to its store. */
+  checkoutsPerProjectPerMinute: number;
+  /** A store's notifications per minute to one project's webhook, whatever address they come from. */
+  webhooksPerMinute: number;
+  /** Notifications per minute from one address to webhook ids this instance has not found yet. */
+  unknownWebhooksPerMinute: number;
   /** Saves of a scope's functions per minute: each one calls the studio's endpoint (its signed ping). */
   functionChecksPerMinute: number;
   /**
@@ -460,6 +466,10 @@ export const DEFAULT_LIMITS: Limits = {
   nameLookupsPerMinute: 30,
   tradeWritesPerMinute: 20,
   purchasesPerMinute: 10,
+  // Ten checkouts a second is far above any game here; it bounds what stolen sessions can make us ask a store.
+  checkoutsPerProjectPerMinute: 600,
+  webhooksPerMinute: 1200,
+  unknownWebhooksPerMinute: 300,
   functionChecksPerMinute: 10,
   functionGrantsPerPlayerPerMinute: 120,
   concurrentGrantRequestsPerPlayer: 4,
@@ -9023,6 +9033,21 @@ export function createApp(deps: AppDeps): App {
     });
   }
 
+  /** Webhook ids this instance found before: theirs is the project's own budget, not the sending address's. */
+  const knownWebhooks = new Set<string>();
+  const MAX_KNOWN_WEBHOOKS = 10_000;
+
+  /**
+   * A store's notification counts against its own project's webhook, never the address it came from: a store sends every
+   * project's from the same few addresses, so one project's flood would stop all of them. Past the budget the answer is
+   * a 503: a store sends that again, and not a 429 (Xsolla).
+   */
+  async function spendWebhook(subject: string, limit: number): Promise<void> {
+    const decision = await limiter.check(subject, limit, MINUTE);
+    if (!decision.limited) return;
+    throw new HttpError(503, "Too many notifications at once; send it again", { code: "webhook_retry" }, { "retry-after": String(Math.max(1, decision.retryAfterSeconds)) });
+  }
+
   /**
    * A store's notification: `POST /api/webhooks/payments/<webhookId>`. No key and no session: the webhook id finds the
    * owner and provider, and the provider checks the store's signature with that owner's secret before anything is
@@ -9030,13 +9055,20 @@ export function createApp(deps: AppDeps): App {
    * A notification that does not check out acts on nothing. A failure of ours or the store's answers 5xx, so the store
    * sends it again; an event about something already done (a retry) changes nothing and is answered as received.
    */
-  async function paymentWebhook(request: Request, webhookId: string): Promise<Response> {
+  async function paymentWebhook(request: Request, webhookId: string, address: string): Promise<Response> {
     if (request.method !== "POST") throw methodNotAllowed("POST");
-    const body = await readBody(request, MAX_WEBHOOK_BYTES);
     requirePayments();
     const unknown = () => new HttpError(404, "Not found", { code: "not_found" });
+    const known = knownWebhooks.has(webhookId);
+    await spendWebhook(known ? `webhook:${webhookId}` : `webhook-lookup:${networkKey(address)}`, known ? limits.webhooksPerMinute : limits.unknownWebhooksPerMinute);
     if (!WEBHOOK_ID_RE.test(webhookId)) throw unknown();
     const found = await paymentSettings.findWebhook(webhookId);
+    if (found && !known) {
+      if (knownWebhooks.size >= MAX_KNOWN_WEBHOOKS) knownWebhooks.clear();
+      knownWebhooks.add(webhookId);
+      await spendWebhook(`webhook:${webhookId}`, limits.webhooksPerMinute);
+    }
+    const body = await readBody(request, MAX_WEBHOOK_BYTES);
     const provider = found ? paymentProviders.find((p) => p.id === found.provider) : undefined;
     const owner = found ? OWNER_RE.exec(found.ownerId) : null;
     const handle = provider?.webhook;
@@ -13284,6 +13316,9 @@ export function createApp(deps: AppDeps): App {
     }
 
     const address = info.address.replace(/^::ffff:(?=\d+\.)/i, "");
+    // A store's notifications have budgets of their own (`spendWebhook`), never the sending address's.
+    const isWebhook = parts[0] === "api" && parts[1] === "webhooks" && parts[2] === "payments" && parts.length === 4;
+    if (isWebhook && !hostingEgress.has(address)) return paymentWebhook(request, parts[3], info.address);
     if (hostingEgress.has(address)) await admitFromHosting(request, parts, address);
     else await spend(`network:${networkKey(info.address)}`, limits.networkPerMinute);
 
@@ -13292,9 +13327,8 @@ export function createApp(deps: AppDeps): App {
     if (path === "api/internal/publishers/teardown") return publisherTeardown(request);
     if (path === "api/internal/functions/call") return websiteFunctionCall(request);
 
-    // Payments: where a web checkout returns to (static), and a store's notifications (no key: the store's signature).
+    // Payments: where a web checkout returns to (static).
     if (path === "payments/done") return paymentDone(request);
-    if (parts[0] === "api" && parts[1] === "webhooks" && parts[2] === "payments" && parts.length === 4) return paymentWebhook(request, parts[3]);
     if (path === "api/payments/options") {
       const { project, player } = await requirePlayer(request);
       return paymentOptions(request, project, player.playerId);
