@@ -24,6 +24,7 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { PLAYER_ID_RE } from "../player-id.ts";
+import { currencyDecimals } from "./currency.ts";
 import {
   PaymentError,
   storeJson,
@@ -59,26 +60,15 @@ const TOKEN_RE = /^[A-Za-z0-9._-]{1,1024}$/;
 const ORDER_ID_RE = /^ord_[A-Za-z0-9_-]{22}$/;
 const MAX_WEBHOOK_BYTES = 64 * 1024;
 
-// ISO 4217 minor units for the currencies that do not have two. Xsolla takes amounts in major units (4.99), our
-// prices are in minor units (499).
-const CURRENCY_EXPONENTS: Readonly<Record<string, number>> = {
-  BIF: 0, CLP: 0, DJF: 0, GNF: 0, ISK: 0, JPY: 0, KMF: 0, KRW: 0, PYG: 0, RWF: 0, UGX: 0, UYI: 0, VND: 0, VUV: 0,
-  XAF: 0, XOF: 0, XPF: 0,
-  BHD: 3, IQD: 3, JOD: 3, KWD: 3, LYD: 3, OMR: 3, TND: 3,
-};
-
-function exponentOf(currency: string): number {
-  return CURRENCY_EXPONENTS[currency] ?? 2;
-}
-
+// Xsolla takes amounts in major units (4.99); our prices are in minor units (499).
 function toMajor(minor: number, currency: string): number {
-  const exponent = exponentOf(currency);
+  const exponent = currencyDecimals(currency);
   // Rounded to the exponent so 459 / 100 is 4.59 and never 4.590000000000001 on the wire.
   return Number((minor / 10 ** exponent).toFixed(exponent));
 }
 
 function toMinor(major: number, currency: string): number {
-  return Math.round(major * 10 ** exponentOf(currency));
+  return Math.round(major * 10 ** currencyDecimals(currency));
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
