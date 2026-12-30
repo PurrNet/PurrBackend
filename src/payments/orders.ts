@@ -146,7 +146,16 @@ export function countsTowardLimit(order: Pick<PaymentOrder, "state">): boolean {
 }
 
 /**
- * Decides `recordPayment`: the player's pending order of this generation becomes `paid` with the payment, unless its
+ * Whether a payment the store confirmed may still land on the order: it waits, or it ended unpaid (`failed`: the store
+ * said so, or its page was closed) and the store's later word is that it was paid. The store has the money then, so the
+ * payment is granted or kept as `paid`, never dropped. No transaction is on such an order yet.
+ */
+function takesPayment(order: Pick<PaymentOrder, "state" | "transactionId">): boolean {
+  return (order.state === "pending" || order.state === "failed") && order.transactionId === null;
+}
+
+/**
+ * Decides `recordPayment`: the player's unpaid order of this generation becomes `paid` with the payment, unless its
  * transaction is another order's. The same payment recorded again answers the order. `byId` and `byTransaction` as
  * `planOrder` reads them; throws `FencedError` for a newer generation's order.
  */
@@ -160,7 +169,7 @@ export function planPayment(
   if (order && order.playerId === playerId && generation !== undefined && isNewerGeneration(order.generation, generation)) throw new FencedError();
   if (!order || order.playerId !== playerId || (generation !== undefined && order.generation !== generation)) return { refused: { ok: false, reason: "order_not_found" } };
   if (order.state === "paid" && order.transactionId === payment.transactionId) return { same: publicOrder(order, at) };
-  if (order.state !== "pending") return { refused: { ok: false, reason: "order_closed", order: publicOrder(order, at) } };
+  if (!takesPayment(order)) return { refused: { ok: false, reason: "order_closed", order: publicOrder(order, at) } };
   const used = found.byTransaction;
   if (used && used.id !== order.id) {
     const own = used.playerId === playerId && (generation === undefined || used.generation === generation);
@@ -254,10 +263,9 @@ export function planOrder(
   if (step.kind === "complete") {
     const order = found.byId;
     if (!order || !ours(order)) return { refused: { ok: false, reason: "order_not_found" } };
-    // As stored: a payment confirmed after the order reads as failed still completes it, and a paid one whose grant
-    // was refused is granted when tried again with its own transaction (never another).
+    // A paid order whose grant was refused is granted when tried again with its own transaction (never another).
     const retried = order.state === "paid" && order.transactionId === step.completion.transactionId;
-    if (order.state !== "pending" && !retried) return { refused: { ok: false, reason: "order_closed", order: publicOrder(order, at) } };
+    if (!takesPayment(order) && !retried) return { refused: { ok: false, reason: "order_closed", order: publicOrder(order, at) } };
     const { transactionId, sandbox, paid } = step.completion;
     base = { ...order, transactionId, sandbox, paid };
     previous = order;

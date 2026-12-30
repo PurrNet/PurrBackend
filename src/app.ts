@@ -249,7 +249,7 @@ import { DEPLOY_TRUST_SCHEMA, trustedEntry, validateDeployTrust, type DeployTrus
 import { OutboundError, type OutboundHttp, type OutboundRefusal } from "./outbound/http.ts";
 import { openText, sealText } from "./seal.ts";
 import { checkProviders, PAYMENT_PROVIDERS } from "./payments/registry.ts";
-import { newOrderId, ORDER_ID_RE, transactionLedgerOf } from "./payments/orders.ts";
+import { newOrderId, ORDER_ID_RE, publicOrder, transactionLedgerOf } from "./payments/orders.ts";
 import { openSecrets, sealSecrets } from "./payments/seal.ts";
 import {
   CLIENT_PLATFORMS,
@@ -8671,6 +8671,7 @@ export function createApp(deps: AppDeps): App {
       }
       // Confirmed twice (a store's retry, `finish` after the notification): granted once, answered as it is.
       if (result.reason === "order_closed" && result.order.state === "granted" && result.order.transactionId === payment.transactionId) return { order: result.order };
+      if (result.reason === "order_closed" && result.order.transactionId !== null && result.order.transactionId !== payment.transactionId) return paidAgain(subject, order, provider, payment);
       // The transaction never grants on this order (another order's, a deleted account's, or refunded before its payment
       // was heard): the checkout ends here, rather than waiting as pending.
       if (result.reason === "transaction_used" && result.order?.id !== order.id && order.state === "pending") {
@@ -8699,6 +8700,34 @@ export function createApp(deps: AppDeps): App {
     }, { at: now().toISOString() });
     if (!recorded.ok) throw orderRefused(recorded);
     return { order: recorded.order, refused };
+  }
+
+  /**
+   * A second payment the store took on one checkout (another transaction on an order already paid): it becomes an order
+   * of its own, granted or kept as `paid` like any other, so the studio sees both and can refund one. Its id follows from
+   * the transaction, so the store's retry finds the same order and never makes a third.
+   */
+  async function paidAgain(
+    subject: Subject & { actor: "player" | "server" },
+    first: PaymentOrder,
+    provider: PaymentProvider,
+    payment: VerifiedPayment
+  ): Promise<{ order: PaymentOrder; refused?: HttpError }> {
+    const owner = subject.project.ownerId;
+    const at = now().toISOString();
+    const known = await inventory.findOrder(owner, { provider: provider.id, transactionId: payment.transactionId }, at);
+    if (known) return known.playerId === subject.playerId ? retryGrant(subject, publicOrder(known)) : { order: first };
+    const digest = createHmac("sha256", privacyKey).update(`payment-again\n${owner}\n${provider.id}\n${payment.transactionId}`).digest();
+    const id = `ord_${digest.subarray(0, 16).toString("base64url")}`;
+    const created = await inventory.createOrder(
+      owner,
+      subject.playerId,
+      { ...first, id, state: "pending", transactionId: null, sandbox: payment.sandbox, paid: null, granted: [], owed: [], createdAt: at, updatedAt: at },
+      { at, maxPending: Number.MAX_SAFE_INTEGER }
+    );
+    if (!created.ok) throw new Error("a second payment's order was not kept");
+    console.warn(`[backend] ${provider.id} took a second payment on one checkout of ${owner}: kept as an order of its own`);
+    return completePurchase(subject, created.order, provider, { ...payment, orderId: id });
   }
 
   /** A paid order's grant tried again, with its own recorded payment; any other order as it is. */

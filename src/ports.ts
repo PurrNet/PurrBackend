@@ -2412,8 +2412,9 @@ export interface InventoryStore {
    *   `TransactionMarker`): read in the same step, under a lock per project and transaction (PostgreSQL) or the one
    *   writer (SQLite), so two scopes' redeems at once never both land. That read crosses the owners of one project, by
    *   exact provider and transaction id, and answers only whether one exists: never the order, its player or scope.
-   * - `completeOrder` (a checkout paid): the player's order of this id and generation, still `pending` as stored (or
-   *   `paid` with this same transaction: a grant tried again), becomes `granted` with the transaction, `sandbox` and
+   * - `completeOrder` (a checkout paid): the player's order of this id and generation, still `pending` as stored, or
+   *   `failed` (it ended unpaid, and the store's later word is that it was paid), or `paid` with this same transaction (a
+   *   grant tried again), becomes `granted` with the transaction, `sandbox` and
    *   `paid`, and `operations` granted; `order_not_found`, `order_closed` or `transaction_used` otherwise.
    * - `refundOrder`: the player's `granted` (or `paid`) order of this id becomes `refunded`; `operations` is empty,
    *   and the store makes one `reclaim` per line granted (none for a `paid` one): what the player holds of it is
@@ -2456,8 +2457,8 @@ export interface InventoryStore {
     options: { at: string } & WriteFence
   ): Promise<PaymentOrder | null>;
   /**
-   * Records a checkout paid at the store whose grant was refused: the player's `pending` order of this id and
-   * generation becomes `paid`, with the transaction, `sandbox` and `paid`, fenced. The transaction is checked unique in
+   * Records a checkout paid at the store whose grant was refused: the player's `pending` (or `failed`: paid after it
+   * ended) order of this id and generation becomes `paid`, with the transaction, `sandbox` and `paid`, fenced. The transaction is checked unique in
    * the same step, as `apply` does (`transaction_used`). The same payment recorded again answers the order as it is.
    */
   recordPayment(

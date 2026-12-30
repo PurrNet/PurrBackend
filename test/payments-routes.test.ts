@@ -1155,6 +1155,65 @@ test("a checkout the store confirms on its own frees its place when the store sa
   assert.equal(again.status, 200, again.text);
 });
 
+test("a payment heard after its order ended is still granted, or kept as paid when the grant is refused", async () => {
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  const checkout = async () =>
+    (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "starter" } })).body.order.id as string;
+  const pay = (orderId: string, transactionId: string) =>
+    notify(app, webhookId, [{ type: "paid", orderId, payment: { transactionId, orderId, sandbox: false, quantity: 1, paid: { amount: 199, currency: "USD" } } }]);
+  const read = async (id: string) => (await call(app, "GET", `/api/player/purchases/${id}`, { session: alice.session, scope: "editor" })).body;
+
+  // The store said it ended, then that it was paid: the money was taken, so the player gets it.
+  const first = await checkout();
+  assert.equal((await notify(app, webhookId, [{ type: "failed", orderId: first }])).status, 200);
+  assert.equal((await read(first)).order.state, "failed");
+  assert.equal((await pay(first, "cs_after_end")).status, 200);
+  assert.deepEqual([(await read(first)).order.state, await gemsOf(app, alice)], ["granted", 100]);
+  // Heard again: once.
+  assert.equal((await pay(first, "cs_after_end")).status, 200);
+  assert.equal(await gemsOf(app, alice), 100);
+});
+
+test("a late payment whose place was taken meanwhile is kept as paid with its transaction, for the studio to refund", async () => {
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  const checkout = async () =>
+    (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "starter" } })).body.order.id as string;
+  const pay = (orderId: string, transactionId: string) =>
+    notify(app, webhookId, [{ type: "paid", orderId, payment: { transactionId, orderId, sandbox: false, quantity: 1, paid: { amount: 199, currency: "USD" } } }]);
+  const first = await checkout();
+  assert.equal((await notify(app, webhookId, [{ type: "failed", orderId: first }])).status, 200);
+  const second = await checkout();
+  assert.equal((await pay(second, "cs_second")).status, 200);
+  assert.equal((await pay(first, "cs_first")).status, 200);
+  const late = (await call(app, "GET", `/api/player/purchases/${first}`, { session: alice.session, scope: "editor" })).body;
+  assert.deepEqual([late.order.state, late.order.transactionId, late.grantRefused?.code], ["paid", "cs_first", "product_limit"], JSON.stringify(late));
+  assert.equal(await gemsOf(app, alice), 100);
+  // Its refund at the store is recorded on it.
+  assert.equal((await notify(app, webhookId, [{ type: "refunded", transactionId: "cs_first" }])).status, 200);
+  assert.equal((await call(app, "GET", `/api/player/purchases/${first}`, { session: alice.session, scope: "editor" })).body.order.state, "refunded");
+});
+
+test("a second payment on one checkout is an order of its own: granted, and never dropped", async () => {
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  const { body } = await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } });
+  const orderId = body.order.id as string;
+  const pay = (transactionId: string) =>
+    notify(app, webhookId, [{ type: "paid", orderId, payment: { transactionId, orderId, sandbox: false, quantity: 1, paid: { amount: 499, currency: "USD" } } }]);
+  for (const tx of ["cs_a", "cs_b", "cs_b", "cs_a"]) assert.equal((await pay(tx)).status, 200);
+  const { orders } = (await call(app, "GET", "/api/player/purchases", { session: alice.session, scope: "editor" })).body;
+  assert.deepEqual(orders.map((o: any) => [o.transactionId, o.state]).sort(), [["cs_a", "granted"], ["cs_b", "granted"]]);
+  assert.equal(await gemsOf(app, alice), 1000);
+});
+
 test("an abandoned web checkout gives its place back once the store has closed its page, and never before", async () => {
   // A store that says nothing of a page the player just closed (Xsolla) held a limited product's place for good.
   abandoned.length = 0;

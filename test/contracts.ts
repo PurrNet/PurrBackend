@@ -5080,7 +5080,13 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     const failed = pending();
     await s.inventory.createOrder(OWNER, "q", failed, { at: at(0), maxPending: 3 });
     assert.equal((await s.inventory.updateOrder(OWNER, "q", failed.id, { state: "failed" }, { at: at(1) }))?.state, "failed");
-    assert.equal((await apply(s, "q", [gems(5)], { completeOrder: { id: failed.id, transactionId: "x", sandbox: false, paid: null } })).ok, false);
+    // The store's later word that it was paid still lands: it has the money. Granted, or recorded when the grant is refused.
+    assert.ok((await apply(s, "q", [gems(5)], { completeOrder: { id: failed.id, transactionId: "x", sandbox: false, paid: null } })).ok);
+    const other = pending();
+    await s.inventory.createOrder(OWNER, "q", other, { at: at(0), maxPending: 3 });
+    await s.inventory.updateOrder(OWNER, "q", other.id, { state: "failed" }, { at: at(1) });
+    const recorded = await s.inventory.recordPayment(OWNER, "q", other.id, { transactionId: "y", sandbox: false, paid: null }, { at: at(2) });
+    assert.deepEqual(recorded.ok && [recorded.order.state, recorded.order.transactionId], ["paid", "y"]);
   });
 
   test(`${name}: a product's limit counts the player's granted and refunded orders of it, in the same step`, async () => {
