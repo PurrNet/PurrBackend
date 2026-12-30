@@ -7,7 +7,8 @@
 //   longer documents `purchase.checkout` on that call (its webhooks still carry it), so it may need Xsolla to enable
 //   it for the project. A product that names a Store item (`{ sku }`) uses the Store's
 //   `POST https://store.xsolla.com/api/v3/project/<projectId>/admin/payment/token`, Xsolla's current recommended
-//   way, which prices the item from the studio's Xsolla catalog.
+//   way, which prices the item from the studio's Xsolla catalog. An item hidden from the store is refused (422, "Cart
+//   is empty"; seen 2026-12-30).
 // - Both take HTTP basic auth with `merchantId:apiKey` (the Store accepts the merchant id in place of the project id),
 //   so the studio creates one company-wide key under Company settings > API keys.
 // - The payment page is `https://secure.xsolla.com/paystation4/?token=<token>`, `sandbox-secure.xsolla.com` in
@@ -385,9 +386,10 @@ function customOrderOf(part: Record<string, unknown>): string | undefined {
 }
 
 /**
- * A payment: our order, Xsolla's transaction id, sandbox or not, what was paid and what for. A separate `payment` was
- * read from Xsolla's sandbox on 2026-12-30. The rest is from developers.xsolla.com, not yet seen: `custom_parameters`
- * is beside `billing` in a combined notice, and `dry_run` is 1 for a test payment and left out of a real one.
+ * A payment: our order, Xsolla's transaction id, sandbox or not, what was paid and what for. Both kinds were read
+ * from Xsolla's sandbox on 2026-12-30: one project sends `payment` for our own price and a combined `order_paid` for a
+ * Store item. From developers.xsolla.com only: `custom_parameters` is beside `billing` in a combined notice (a Store
+ * item's has none, `external_id` names the order), and `dry_run` is 1 for a test payment and left out of a real one.
  */
 function paidEvent(payload: Record<string, unknown>, billing: Record<string, unknown>): { event: WebhookEvent } | { reason: string } {
   const transaction = billing.transaction;

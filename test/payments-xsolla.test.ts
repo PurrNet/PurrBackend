@@ -520,6 +520,52 @@ test("a combined order_paid notification reads as paid from its billing part", a
   assert.equal(event.payment.sandbox, true);
 });
 
+test("a Store item's combined order_paid as Xsolla's sandbox really sends it is charged for the item", async () => {
+  // A sandbox notification of 2026-12-30, ids and email replaced: no custom_parameters, amounts as text, 4 decimals.
+  const { body, headers } = signed({
+    items: [{ sku: "gems_500", type: "virtual_good", is_pre_order: false, quantity: 1, amount: "4.9900", promotions: [] }],
+    notification_type: "order_paid",
+    order: {
+      id: 641,
+      mode: "sandbox",
+      currency_type: "real",
+      currency: "USD",
+      amount: "4.9900",
+      status: "paid",
+      platform: "xsolla",
+      comment: null,
+      invoice_id: "1234",
+      promotions: [],
+    },
+    user: { external_id: PLAYER_ID, email: "player@example.com", country: "US" },
+    billing: {
+      notification_type: "payment",
+      settings: { project_id: 44056, merchant_id: 121212 },
+      purchase: { total: { currency: "USD", amount: 4.99 } },
+      transaction: { id: 1234, external_id: ORDER_ID, dry_run: 1, payment_method: 1380, payment_method_name: "Bank card" },
+      payment_details: { payment: { currency: "USD", amount: 5.39 }, sales_tax: { currency: "USD", amount: 0.4, percent: 8 } },
+    },
+  });
+  const result = await xsollaProvider.webhook!(setup().ctx, body, headers);
+  assert.ok(result.ok);
+  assert.deepEqual(result.reply, { status: 204 });
+  assert.deepEqual(result.events, [
+    {
+      type: "paid",
+      orderId: ORDER_ID,
+      payment: {
+        transactionId: "1234",
+        orderId: ORDER_ID,
+        storeProductId: ORDER_ID,
+        sandbox: true,
+        quantity: 1,
+        paid: { amount: 539, currency: "USD" },
+        charged: { price: { amount: 499, currency: "USD" }, items: [{ sku: "gems_500", quantity: 1 }] },
+      },
+    },
+  ]);
+});
+
 test("a forged or missing signature is refused with the INVALID_SIGNATURE reply Xsolla expects", async () => {
   const { ctx } = setup();
   const forged = signed(paymentWebhook(), "not-the-secret");
