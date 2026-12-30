@@ -249,12 +249,13 @@ import { DEPLOY_TRUST_SCHEMA, trustedEntry, validateDeployTrust, type DeployTrus
 import { OutboundError, type OutboundHttp, type OutboundRefusal } from "./outbound/http.ts";
 import { openText, sealText } from "./seal.ts";
 import { checkProviders, PAYMENT_PROVIDERS } from "./payments/registry.ts";
-import { newOrderId, ORDER_ID_RE, publicOrder, transactionLedgerOf } from "./payments/orders.ts";
+import { newOrderId, ORDER_ID_RE, paidAsAsked, PAYMENT_MISMATCH, publicOrder, transactionLedgerOf } from "./payments/orders.ts";
 import { openSecrets, sealSecrets } from "./payments/seal.ts";
 import {
   CLIENT_PLATFORMS,
   PaymentError,
   type BuyerTokenFormat,
+  type CheckoutAsked,
   type ClientPlatform,
   type PaymentHttp,
   type PaymentProduct,
@@ -1318,6 +1319,7 @@ const BUDGET_LABELS: Record<string, string> = {
   "friend-asks": "friend requests from this player to the same player",
   "trade-writes": "trade changes by this player",
   purchases: "purchases started by this player",
+  checkouts: "checkouts started in this project by all its players",
   deploy: "function deploys from GitHub for this project",
   "schedule-run-now": "schedule runs started by hand in this scope",
   "rule-test": "rule tests in this scope",
@@ -1972,6 +1974,9 @@ export function createApp(deps: AppDeps): App {
       noted(ownerId, playerId, (fence) => inventoryBase.updateOrder(ownerId, playerId, id, change, { ...options, ...fence }), (result): Written[] =>
         result === null ? [] : [{ kind: "inventory", entityId: PLAYER_ENTITY }]
       ),
+    // Writes no row, so a late one leaves nothing to remove.
+    dropOrder: (ownerId, playerId, id, fence) =>
+      noted(ownerId, playerId, (noted) => inventoryBase.dropOrder(ownerId, playerId, id, { ...fence, ...noted }), () => []),
     // An offer is the sender's write: it names the receiver's id as a friend request does, and writes nothing of theirs.
     offerTrade: (ownerId, offer, options) =>
       noted(ownerId, offer.from, (fence) => inventoryBase.offerTrade(ownerId, offer, { ...options, ...fence }), tradeWrote),
@@ -5925,8 +5930,13 @@ export function createApp(deps: AppDeps): App {
 
   /** A body for a request that takes no fields: empty or `{}`. Anything else is refused, never ignored. */
   async function readNoFields(request: Request): Promise<void> {
+    await readOptionalFields(request, []);
+  }
+
+  /** A body that may be left out, or a JSON object of these fields alone. */
+  async function readOptionalFields(request: Request, allowed: string[]): Promise<Record<string, unknown>> {
     const raw = await readBody(request, limits.maxJsonBodyBytes);
-    if (raw.length === 0) return;
+    if (raw.length === 0) return {};
     let body: unknown;
     try {
       body = JSON.parse(raw.toString("utf8"));
@@ -5936,7 +5946,8 @@ export function createApp(deps: AppDeps): App {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new HttpError(400, "The body must be empty or a JSON object", { code: "invalid_body" });
     }
-    onlyFields(body as Record<string, unknown>, []);
+    onlyFields(body as Record<string, unknown>, allowed);
+    return body as Record<string, unknown>;
   }
 
   // --- friends ---------------------------------------------------------------
@@ -8780,9 +8791,15 @@ export function createApp(deps: AppDeps): App {
     subject: Subject & { actor: "player" | "server" },
     order: PaymentOrder,
     provider: PaymentProvider,
-    reported: VerifiedPayment
+    reported: VerifiedPayment,
+    acceptAmount = false
   ): Promise<{ order: PaymentOrder; refused?: HttpError }> {
-    const payment = checkedPayment(provider, reported);
+    // Kept with the order, in no copy of it a player reads: what its checkout asked for, and why it waits when paid.
+    const [kept] = await inventory.ordersOf(subject.project.ownerId, { at: now().toISOString(), id: order.id, limit: 1 });
+    const asked = kept?.asked ? (JSON.parse(kept.asked) as CheckoutAsked) : null;
+    const checked = checkedPayment(provider, reported);
+    // The mode the checkout was opened in, whatever the settings say by now.
+    const payment = asked?.sandbox ? { ...checked, sandbox: true } : checked;
     if (payment.orderId !== undefined && payment.orderId !== order.id) {
       console.error(`[backend] payment provider ${provider.id} confirmed another order than the one asked about`);
       throw new HttpError(502, `${provider.title} answered something unexpected; nothing was granted`, { code: "store_unavailable" });
@@ -8793,7 +8810,16 @@ export function createApp(deps: AppDeps): App {
       refuseSandbox(subject.project, payment);
     }
     const owner = subject.project.ownerId;
+    // Paid already with another transaction: a second payment, judged on its own.
+    if (order.state === "paid" && order.transactionId !== payment.transactionId) return paidAgain(subject, order, provider, payment);
     let refused: HttpError | null = null;
+    // Paid for something else than was asked: kept, and granted only when the game's server accepts it. One recorded
+    // already is judged by why it was, since what the store said then is not kept.
+    if (!acceptAmount && (order.state === "paid" ? kept?.problem === PAYMENT_MISMATCH : !paidAsAsked(asked, payment.charged))) {
+      refused = new HttpError(409, "What was paid is not what this purchase asked for; it is paid and kept, not granted: the game's server can grant it anyway (acceptAmount) or refund it", {
+        code: PAYMENT_MISMATCH,
+      });
+    }
     for (let attempt = 0; attempt < STAT_WRITE_ATTEMPTS && !refused; attempt++) {
       const { catalog, stored } = await itemCatalogOf(owner);
       const product = (catalog.products ?? []).find((p) => p.id === order.product);
@@ -8849,7 +8875,12 @@ export function createApp(deps: AppDeps): App {
       transactionId: payment.transactionId,
       sandbox: payment.sandbox,
       paid: payment.paid ?? null,
+      problem: String(refused.extra.code),
     }, { at: now().toISOString() });
+    if (!recorded.ok && recorded.reason === "order_closed" && recorded.order.transactionId !== null) {
+      // Heard again after it was granted (accepted by the server): as it is. Another transaction: a second payment.
+      return recorded.order.transactionId === payment.transactionId ? { order: recorded.order } : paidAgain(subject, order, provider, payment);
+    }
     if (!recorded.ok) throw orderRefused(recorded);
     return { order: recorded.order, refused };
   }
@@ -8871,24 +8902,28 @@ export function createApp(deps: AppDeps): App {
     if (known) return known.playerId === subject.playerId ? retryGrant(subject, publicOrder(known)) : { order: first };
     const digest = createHmac("sha256", privacyKey).update(`payment-again\n${owner}\n${provider.id}\n${payment.transactionId}`).digest();
     const id = `ord_${digest.subarray(0, 16).toString("base64url")}`;
+    const [{ asked = null } = {}] = await inventory.ordersOf(owner, { at, id: first.id, limit: 1 });
     const created = await inventory.createOrder(
       owner,
       subject.playerId,
       { ...first, id, state: "pending", transactionId: null, sandbox: payment.sandbox, paid: null, granted: [], owed: [], createdAt: at, updatedAt: at },
-      { at, maxPending: Number.MAX_SAFE_INTEGER }
+      { at, maxPending: Number.MAX_SAFE_INTEGER, ...(asked !== null ? { asked } : {}) }
     );
     if (!created.ok) throw new Error("a second payment's order was not kept");
     console.warn(`[backend] ${provider.id} took a second payment on one checkout of ${owner}: kept as an order of its own`);
     return completePurchase(subject, created.order, provider, { ...payment, orderId: id });
   }
 
-  /** A paid order's grant tried again, with its own recorded payment; any other order as it is. */
-  async function retryGrant(subject: Subject & { actor: "player" | "server" }, order: PaymentOrder): Promise<{ order: PaymentOrder; refused?: HttpError }> {
+  /**
+   * A paid order's grant tried again, with its own recorded payment; any other order as it is. `acceptAmount`: the
+   * game's server takes what was paid although it is not what was asked for.
+   */
+  async function retryGrant(subject: Subject & { actor: "player" | "server" }, order: PaymentOrder, acceptAmount = false): Promise<{ order: PaymentOrder; refused?: HttpError }> {
     if (order.state !== "paid" || order.transactionId === null) return { order };
     const provider = paymentProviders.find((p) => p.id === order.provider);
     if (!provider) return { order };
     const payment: VerifiedPayment = { transactionId: order.transactionId, orderId: order.id, sandbox: order.sandbox, quantity: order.quantity, ...(order.paid ? { paid: order.paid } : {}) };
-    return completePurchase(subject, order, provider, payment);
+    return completePurchase(subject, order, provider, payment, acceptAmount);
   }
 
   /** An order's answer: the order, and when its grant was refused (it is `paid`), why, so the game can say so. */
@@ -8981,12 +9016,13 @@ export function createApp(deps: AppDeps): App {
     }
     if (action === "grant") {
       if (subject.actor !== "server") throw serverOnly("order: its grant is tried again by reading it or finishing it");
-      await readNoFields(request);
+      const { acceptAmount = false } = await readOptionalFields(request, ["acceptAmount"]);
+      if (typeof acceptAmount !== "boolean") throw new HttpError(400, "acceptAmount must be true or false", { code: "invalid_body" });
       if (!order) throw notFound();
       if (order.state !== "paid" && order.state !== "granted") {
         throw new HttpError(409, `The order is ${order.state}; nothing was changed`, { code: "order_closed", state: order.state });
       }
-      return orderAnswer(await retryGrant(subject, order));
+      return orderAnswer(await retryGrant(subject, order, acceptAmount));
     }
     if (action !== "finish") throw new HttpError(404, "Not found");
     const body = await readJsonObject(request, limits.maxJsonBodyBytes);
@@ -9050,6 +9086,8 @@ export function createApp(deps: AppDeps): App {
     const owner = subject.project.ownerId;
     const { catalog } = await itemCatalogOf(owner);
     const product = productOf(catalog, productId, provider);
+    // Each one is a call to the project's own store account, whoever makes it.
+    await spend(`checkouts:${subject.project.projectId}`, limits.checkoutsPerProjectPerMinute);
     const at = now().toISOString();
     const order: PaymentOrder = {
       id: newOrderId(),
@@ -9094,12 +9132,16 @@ export function createApp(deps: AppDeps): App {
         ...(buyerAddress !== undefined ? { buyerAddress } : {}),
       }));
     } catch (err) {
-      await inventory.updateOrder(owner, subject.playerId, order.id, { state: "failed" }, { at: now().toISOString() });
+      // Refused for what the player sent: nothing was opened, so nothing is kept. A store that failed leaves its trace.
+      if (err instanceof HttpError && err.status < 500) await inventory.dropOrder(owner, subject.playerId, order.id, {});
+      else await inventory.updateOrder(owner, subject.playerId, order.id, { state: "failed" }, { at: now().toISOString() });
       throw err;
     }
     let current = created.order;
-    if (started.storeRef !== undefined) {
-      current = (await inventory.updateOrder(owner, subject.playerId, order.id, { storeRef: started.storeRef }, { at: now().toISOString() })) ?? current;
+    if (started.storeRef !== undefined || started.asked) {
+      // Kept before the player is given the page, so no payment is ever read without what was asked for.
+      const change = { ...(started.storeRef !== undefined ? { storeRef: started.storeRef } : {}), ...(started.asked ? { asked: JSON.stringify(started.asked) } : {}) };
+      current = (await inventory.updateOrder(owner, subject.playerId, order.id, change, { at: now().toISOString() })) ?? current;
     }
     // Kept before the player is given the page: without it, a page left unpaid would hold its place for good.
     if (provider.abandon && started.abandonRef !== undefined) {

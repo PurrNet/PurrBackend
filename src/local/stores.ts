@@ -111,9 +111,13 @@ import {
 } from "../items.ts";
 import { claimKey, decideClaim, passHeld, type ClaimRefusal } from "../passes.ts";
 import {
+  changedOrder,
   countsTowardLimit,
   decideOrder,
+  matchesFilter,
   newestOrderFirst,
+  newStoredOrder,
+  orderRecord,
   orderStateAt,
   orderStepOf,
   planPayment,
@@ -2712,9 +2716,11 @@ type OrderRow = {
   updated_at: string;
   generation: string;
   write_id: string;
+  asked: string | null;
+  problem: string | null;
 };
 const ORDER_COLUMNS =
-  "id, player_id, provider, product, quantity, state, transaction_id, store_ref, sandbox, paid_amount, paid_currency, granted, owed, created_at, updated_at, generation, write_id";
+  "id, player_id, provider, product, quantity, state, transaction_id, store_ref, sandbox, paid_amount, paid_currency, granted, owed, created_at, updated_at, generation, write_id, asked, problem";
 
 function storedOrderOf(row: OrderRow): StoredOrder {
   return {
@@ -2732,6 +2738,8 @@ function storedOrderOf(row: OrderRow): StoredOrder {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     playerId: row.player_id,
+    asked: row.asked,
+    problem: row.problem,
     generation: row.generation,
     writeId: row.write_id,
   };
@@ -3122,16 +3130,31 @@ export function createSqliteInventoryStore(
   );
   // An order's row, written whole (its player, product and creation never change).
   const upsertOrder = db.prepare(
-    `INSERT INTO player_orders (owner_id, ${ORDER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO player_orders (owner_id, ${ORDER_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (owner_id, id) DO UPDATE SET state = excluded.state, transaction_id = excluded.transaction_id, store_ref = excluded.store_ref,
        sandbox = excluded.sandbox, paid_amount = excluded.paid_amount, paid_currency = excluded.paid_currency, granted = excluded.granted,
-       owed = excluded.owed, updated_at = excluded.updated_at, generation = excluded.generation, write_id = excluded.write_id`
+       owed = excluded.owed, updated_at = excluded.updated_at, generation = excluded.generation, write_id = excluded.write_id,
+       asked = excluded.asked, problem = excluded.problem`
   );
   const putOrder = (ownerId: string, o: StoredOrder) =>
     upsertOrder.run(
       ownerId, o.id, o.playerId, o.provider, o.product, o.quantity, o.state, o.transactionId, o.storeRef, o.sandbox ? 1 : 0,
-      o.paid?.amount ?? null, o.paid?.currency ?? null, JSON.stringify(o.granted), JSON.stringify(o.owed), o.createdAt, o.updatedAt, o.generation, o.writeId
+      o.paid?.amount ?? null, o.paid?.currency ?? null, JSON.stringify(o.granted), JSON.stringify(o.owed), o.createdAt, o.updatedAt, o.generation, o.writeId,
+      o.asked, o.problem
     );
+  // An owner's orders (`ordersOf`), a state read at the time (`$cutoff`: `ORDER_PENDING_MS` before it). The paid ones,
+  // few among many, have an index and a statement of their own.
+  const orderFilter = `owner_id = $owner
+       AND ($state IS NULL OR CASE WHEN state = 'pending' AND created_at <= $cutoff THEN 'failed' ELSE state END = $state)
+       AND ($provider IS NULL OR provider = $provider) AND ($tx IS NULL OR transaction_id = $tx) AND ($player IS NULL OR player_id = $player)
+       AND ($beforeAt IS NULL OR created_at < $beforeAt OR created_at = $beforeAt AND id < $beforeId)
+     ORDER BY created_at DESC, id DESC LIMIT $limit`;
+  const selectOwnerOrders = db.prepare(`SELECT ${ORDER_COLUMNS} FROM player_orders WHERE ${orderFilter}`);
+  const selectOwnerPaidOrders = db.prepare(`SELECT ${ORDER_COLUMNS} FROM player_orders WHERE state = 'paid' AND ${orderFilter}`);
+  const dropPendingOrder = db.prepare(
+    `DELETE FROM player_orders WHERE owner_id = $owner AND player_id = $player AND id = $id AND state = 'pending'
+       AND ($generation IS NULL OR generation = $generation)`
+  );
   const removeOrders = db.prepare("DELETE FROM player_orders WHERE owner_id = ? AND player_id = ?");
   const removeOrdersWrittenBy = db.prepare("DELETE FROM player_orders WHERE owner_id = ? AND player_id = ? AND write_id = ?");
   const selectPaidTransactions = db.prepare("SELECT provider, transaction_id FROM player_orders WHERE owner_id = ? AND player_id = ? AND transaction_id IS NOT NULL");
@@ -3596,7 +3619,7 @@ export function createSqliteInventoryStore(
           }) as { n: number | bigint };
           if (Number(held.n) + order.quantity > options.productLimit) return { ok: false, reason: "product_limit", limit: options.productLimit };
         }
-        const row: StoredOrder = { ...publicOrder(order), state: "pending", playerId, generation: generation ?? "", writeId: options.writeId ?? "" };
+        const row = newStoredOrder(order, playerId, options);
         putOrder(ownerId, row);
         return { ok: true, order: publicOrder(row) };
       });
@@ -3609,15 +3632,15 @@ export function createSqliteInventoryStore(
         const found = storedOrderOf(row);
         if (options.generation !== undefined && isNewerGeneration(found.generation, options.generation)) throw new FencedError();
         if (found.state !== "pending" || (options.generation !== undefined && found.generation !== options.generation)) return null;
-        const updated: StoredOrder = {
-          ...found,
-          ...(change.storeRef !== undefined ? { storeRef: change.storeRef } : {}),
-          ...(change.state ? { state: change.state } : {}),
-          updatedAt: options.at,
-          writeId: options.writeId ?? found.writeId,
-        };
+        const updated = changedOrder(found, change, options);
         putOrder(ownerId, updated);
         return publicOrder(updated);
+      });
+    },
+    async dropOrder(ownerId, playerId, id, fence) {
+      return transaction(db, () => {
+        fenced(ownerId, fence);
+        return Number(dropPendingOrder.run({ owner: ownerId, player: playerId, id, generation: fence.generation ?? null }).changes) > 0;
       });
     },
     async recordPayment(ownerId, playerId, id, payment, options) {
@@ -3640,6 +3663,27 @@ export function createSqliteInventoryStore(
         return row && row.player_id === playerId ? [publicOrder(storedOrderOf(row), at)] : [];
       }
       return (selectPlayerOrders.all({ owner: ownerId, player: playerId, limit: limit ?? -1 }) as OrderRow[]).map((r) => publicOrder(storedOrderOf(r), at));
+    },
+    async ordersOf(ownerId, filter) {
+      const { id, transactionId, provider } = filter;
+      if (id !== undefined || (transactionId !== undefined && provider !== undefined)) {
+        const row = (id !== undefined ? selectOrder.get(ownerId, id) : selectOrderByTransaction.get(ownerId, provider as string, transactionId as string)) as OrderRow | undefined;
+        const found = row ? storedOrderOf(row) : null;
+        return found && matchesFilter(found, filter) ? [orderRecord(found, filter.at)] : [];
+      }
+      const select = filter.state === "paid" ? selectOwnerPaidOrders : selectOwnerOrders;
+      const rows = select.all({
+        owner: ownerId,
+        state: filter.state ?? null,
+        cutoff: new Date(Date.parse(filter.at) - ORDER_PENDING_MS).toISOString(),
+        provider: provider ?? null,
+        tx: transactionId ?? null,
+        player: filter.playerId ?? null,
+        beforeAt: filter.before?.createdAt ?? null,
+        beforeId: filter.before?.id ?? null,
+        limit: filter.limit,
+      }) as OrderRow[];
+      return rows.map((row) => orderRecord(storedOrderOf(row), filter.at));
     },
     async bought(ownerId, playerId, product) {
       return Number((sumBought.get({ owner: ownerId, player: playerId, product, generation: null }) as { n: number | bigint }).n);
@@ -4237,7 +4281,7 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
           .reduce((sum, o) => sum + o.quantity, 0);
         if (held + order.quantity > options.productLimit) return { ok: false, reason: "product_limit", limit: options.productLimit };
       }
-      const row: StoredOrder = { ...publicOrder(order), state: "pending", playerId, generation: generation ?? "", writeId: options.writeId ?? "" };
+      const row = newStoredOrder(order, playerId, options);
       putOrder(ownerId, row);
       return { ok: true, order: publicOrder(row) };
     },
@@ -4246,15 +4290,16 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
       if (!found) return null;
       if (options.generation !== undefined && isNewerGeneration(found.generation, options.generation)) throw new FencedError();
       if (found.state !== "pending" || (options.generation !== undefined && found.generation !== options.generation)) return null;
-      const row: StoredOrder = {
-        ...found,
-        ...(change.storeRef !== undefined ? { storeRef: change.storeRef } : {}),
-        ...(change.state ? { state: change.state } : {}),
-        updatedAt: options.at,
-        writeId: options.writeId ?? found.writeId,
-      };
+      const row = changedOrder(found, change, options);
       putOrder(ownerId, row);
       return publicOrder(row);
+    },
+    async dropOrder(ownerId, playerId, id, { generation }) {
+      const before = orders.length;
+      orders = orders.filter(
+        (o) => o.ownerId !== ownerId || o.playerId !== playerId || o.id !== id || o.state !== "pending" || (generation !== undefined && o.generation !== generation)
+      );
+      return orders.length < before;
     },
     async recordPayment(ownerId, playerId, id, payment, options) {
       const reads = orderReads(ownerId, playerId, options.generation);
@@ -4273,6 +4318,13 @@ export function createMemoryInventoryStore(registry?: MemoryEntityStore, friends
         .sort(newestOrderFirst)
         .slice(0, limit)
         .map((o) => publicOrder(o, when));
+    },
+    async ordersOf(ownerId, filter) {
+      return orders
+        .filter((o) => o.ownerId === ownerId && matchesFilter(o, filter))
+        .sort(newestOrderFirst)
+        .slice(0, filter.limit)
+        .map((o) => orderRecord(o, filter.at));
     },
     async bought(ownerId, playerId, product) {
       return orders

@@ -1807,6 +1807,37 @@ export interface PaymentOrder {
   updatedAt: string;
 }
 
+/** An order with whose it is and what is kept with it, which no player reads (`InventoryStore.ordersOf`). */
+export interface OrderRecord extends PaymentOrder {
+  playerId: string;
+  /** What its checkout asked the store to charge for (`CheckoutAsked`), as JSON text; null when the store says no such thing. */
+  asked: string | null;
+  /** While `paid`: the code its grant was refused with when the payment was recorded. */
+  problem: string | null;
+}
+
+/** Which of an owner's orders `InventoryStore.ordersOf` answers; what is left out is not asked about. */
+export interface OrderFilter {
+  /** The time states are read at (`OrderState`). */
+  at: string;
+  limit: number;
+  id?: string;
+  state?: OrderState;
+  provider?: string;
+  transactionId?: string;
+  playerId?: string;
+  /** Only orders after this one in the list: the last one of the page before. */
+  before?: { createdAt: string; id: string };
+}
+
+/** A payment the store confirmed whose grant was refused (`InventoryStore.recordPayment`), and with which code (`OrderRecord.problem`). */
+export interface RecordedPayment {
+  transactionId: string;
+  sandbox: boolean;
+  paid: { amount: number; currency: string } | null;
+  problem?: string;
+}
+
 /**
  * The operator's switches over what is sold while payments are on. None of them stops what was begun: a checkout still
  * finishes, and a store's notifications and refunds are always heard.
@@ -2462,19 +2493,25 @@ export interface InventoryStore {
     ownerId: string,
     playerId: string,
     order: PaymentOrder,
-    options: { at: string; maxPending: number; productLimit?: number; heldProviders?: readonly string[] } & WriteFence
+    options: { at: string; maxPending: number; productLimit?: number; heldProviders?: readonly string[]; asked?: string } & WriteFence
   ): Promise<OrderCreateResult>;
   /**
-   * Changes the player's order of this id and generation while it is `pending` as stored: its `storeRef`, or `state`
-   * `failed` (the checkout ended unpaid). Null when there is no such pending order; nothing changed.
+   * Changes the player's order of this id and generation while it is `pending` as stored: its `storeRef`, what it
+   * asked for (`OrderRecord.asked`), or `state` `failed` (the checkout ended unpaid). Null when there is no such pending
+   * order; nothing changed.
    */
   updateOrder(
     ownerId: string,
     playerId: string,
     id: string,
-    change: { storeRef?: string; state?: "failed" },
+    change: { storeRef?: string; asked?: string; state?: "failed" },
     options: { at: string } & WriteFence
   ): Promise<PaymentOrder | null>;
+  /**
+   * Removes the player's order of this id and generation while it is `pending` as stored: its store refused the checkout
+   * for what the player sent, so there is no page anyone could pay on. False when there is no such pending order.
+   */
+  dropOrder(ownerId: string, playerId: string, id: string, fence: WriteFence): Promise<boolean>;
   /**
    * Records a checkout paid at the store whose grant was refused: the player's `pending` (or `failed`: paid after it
    * ended) order of this id and generation becomes `paid`, with the transaction, `sandbox` and `paid`, fenced. The transaction is checked unique in
@@ -2484,9 +2521,14 @@ export interface InventoryStore {
     ownerId: string,
     playerId: string,
     id: string,
-    payment: { transactionId: string; sandbox: boolean; paid: { amount: number; currency: string } | null },
+    payment: RecordedPayment,
     options: { at: string } & WriteFence
   ): Promise<OrderPaymentResult>;
+  /**
+   * The owner's orders across its players, newest first (as `orders`), at most `filter.limit`: the studio's own list of
+   * what was bought, and one order with what no player reads (`OrderRecord`). Read only, like `findOrder`.
+   */
+  ordersOf(ownerId: string, filter: OrderFilter): Promise<OrderRecord[]>;
   /** The player's orders, newest first (by `createdAt`, then id), at most `limit` (all when left out), or the one `id`. States read at `at`. */
   orders(ownerId: string, playerId: string, options: { at: string; limit?: number; id?: string }): Promise<PaymentOrder[]>;
   /** How many of `product` the player bought: the quantities of their paid, granted and refunded orders of it, summed by the store. */

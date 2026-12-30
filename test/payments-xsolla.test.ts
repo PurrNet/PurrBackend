@@ -316,22 +316,71 @@ test("a signed payment notification reads as paid for our order, with Xsolla's t
         sandbox: true,
         quantity: 1,
         paid: { amount: 499, currency: "USD" },
+        charged: { price: { amount: 499, currency: "USD" }, items: null },
       },
     },
   ]);
 });
 
-test("a live payment is not sandbox unless Xsolla says dry run or the settings say sandbox", async () => {
-  const live = setup({ ...SETTINGS, sandbox: "false" });
-  const real = paymentWebhook({ transaction: { id: 5, external_id: ORDER_ID } });
-  let result = await xsollaProvider.webhook!(live.ctx, signed(real).body, signed(real).headers);
-  assert.ok(result.ok && result.events[0]?.type === "paid");
-  assert.equal(result.events[0].payment.sandbox, false);
-  // A dry run is sandbox whatever the settings say.
-  const dry = paymentWebhook({ transaction: { id: 5, external_id: ORDER_ID, dry_run: 1 } });
-  result = await xsollaProvider.webhook!(live.ctx, signed(dry).body, signed(dry).headers);
-  assert.ok(result.ok && result.events[0]?.type === "paid");
-  assert.equal(result.events[0].payment.sandbox, true);
+test("a payment is sandbox when Xsolla's notice says so, never because of what the settings say by then", async () => {
+  // The settings may have changed since the checkout: its own mode is kept on the order (`asked.sandbox`).
+  const sandboxOf = async (settings: Record<string, string>, transaction: Record<string, unknown>) => {
+    const { ctx } = setup(settings);
+    const payload = paymentWebhook({ transaction: { id: 5, external_id: ORDER_ID, ...transaction } });
+    const result = await xsollaProvider.webhook!(ctx, signed(payload).body, signed(payload).headers);
+    assert.ok(result.ok && result.events[0]?.type === "paid");
+    return result.events[0].payment.sandbox;
+  };
+  for (const sandbox of ["true", "false"]) {
+    assert.equal(await sandboxOf({ ...SETTINGS, sandbox }, {}), false, `a real payment, settings ${sandbox}`);
+    assert.equal(await sandboxOf({ ...SETTINGS, sandbox }, { dry_run: 0 }), false);
+    for (const dry_run of [1, "1", true]) assert.equal(await sandboxOf({ ...SETTINGS, sandbox }, { dry_run }), true, `dry_run ${String(dry_run)}, settings ${sandbox}`);
+  }
+});
+
+test("a checkout says what it asked Xsolla to charge: the price and currency, or the Store item, and its mode", async () => {
+  const own = setup({ ...SETTINGS, sandbox: "false" });
+  assert.deepEqual((await xsollaProvider.checkout!(own.ctx, order({ USD: 499, JPY: 700 }, {}, { currency: "JPY" }))).asked, { sandbox: false, price: { amount: 700, currency: "JPY" } });
+  const sku = setup();
+  assert.deepEqual((await xsollaProvider.checkout!(sku.ctx, order(undefined, { sku: "gems_500" }, { country: "US" }))).asked, { sandbox: true, sku: "gems_500" });
+});
+
+test("a payment says what Xsolla charged for: from the checkout, or from the combined order with its amounts as text", async () => {
+  const chargedOf = async (payload: unknown) => {
+    const { ctx } = setup();
+    const result = await xsollaProvider.webhook!(ctx, signed(payload).body, signed(payload).headers);
+    assert.ok(result.ok && result.events[0]?.type === "paid", JSON.stringify(result));
+    return result.events[0].payment.charged;
+  };
+  // The price asked for, never what the player's payment method paid in its own currency.
+  assert.deepEqual(
+    await chargedOf(paymentWebhook({ payment_details: { payment: { currency: "EUR", amount: 4.61 } } })),
+    { price: { amount: 499, currency: "USD" }, items: null }
+  );
+  const combined = {
+    notification_type: "order_paid",
+    items: [{ sku: "gems_500", type: "virtual_good", quantity: 1, amount: "4.99" }],
+    order: { id: 641, mode: "default", currency_type: "real", currency: "USD", amount: "4.99", status: "paid" },
+    custom_parameters: {},
+    billing: { transaction: { id: 1234, external_id: ORDER_ID }, purchase: { total: { currency: "USD", amount: 5.49 } } },
+  };
+  assert.deepEqual(await chargedOf(combined), { price: { amount: 499, currency: "USD" }, items: [{ sku: "gems_500", quantity: 1 }] });
+  // Nothing readable is said as nothing, for the app to keep the payment aside.
+  assert.deepEqual(await chargedOf(paymentWebhook({ purchase: { checkout: { currency: "usd", amount: "lots" } } })), { price: null, items: null });
+  assert.deepEqual(await chargedOf({ ...combined, order: { ...combined.order, amount: "4.99 USD" }, billing: { transaction: combined.billing.transaction } }), { price: null, items: [{ sku: "gems_500", quantity: 1 }] });
+  assert.deepEqual(await chargedOf({ ...combined, items: [{ sku: "gems_500" }] }), { price: { amount: 499, currency: "USD" }, items: null });
+});
+
+test("a combined notification names our order in custom_parameters beside billing, where Xsolla documents it", async () => {
+  const { ctx } = setup();
+  const payload = {
+    notification_type: "order_paid",
+    order: { id: 641, mode: "default", currency: "USD", amount: "4.99", status: "paid" },
+    custom_parameters: { purrnet_order: ORDER_ID },
+    billing: { transaction: { id: 1234 } },
+  };
+  const result = await xsollaProvider.webhook!(ctx, signed(payload).body, signed(payload).headers);
+  assert.ok(result.ok && result.events[0]?.type === "paid" && result.events[0].orderId === ORDER_ID, JSON.stringify(result));
 });
 
 test("a project's External ID option decides nothing: refused external_id, the checkout is asked again with custom_parameters only", async () => {

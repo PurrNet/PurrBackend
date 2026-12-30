@@ -23,6 +23,7 @@ import {
   checkBuyer,
   PaymentError,
   REQUIRE_BUYER_TOKEN_SETTING,
+  type CheckoutAsked,
   type PaymentProvider,
   type VerifiedPayment,
   type WebhookEvent,
@@ -107,6 +108,11 @@ const receiptStore: PaymentProvider = {
 let webAbandon: "ended" | "open" | "down" = "ended";
 const abandoned: string[] = [];
 
+/** What the fake web store says it asked for at the next checkouts (`CheckoutStarted.asked`); left out, nothing. */
+let webAsked: CheckoutAsked | undefined;
+/** What the fake web store's next checkouts fail with; left out, they start. */
+let webRefusal: PaymentError | undefined;
+
 /** The buyer's address each fake-web checkout was given, in order. */
 const webBuyerAddresses: (string | undefined)[] = [];
 
@@ -121,7 +127,8 @@ const webStore: PaymentProvider = {
   validateProduct: (_entry, prices) => (prices ? [] : [{ field: "", message: "needs prices" }]),
   async checkout(_ctx, order) {
     webBuyerAddresses.push(order.buyerAddress);
-    return { next: { type: "open_url", url: `https://pay.store.test/${order.id}` }, storeRef: `sess_${order.id}`, abandonRef: `page-token-${order.id}` };
+    if (webRefusal) throw webRefusal;
+    return { next: { type: "open_url", url: `https://pay.store.test/${order.id}` }, storeRef: `sess_${order.id}`, abandonRef: `page-token-${order.id}`, ...(webAsked ? { asked: webAsked } : {}) };
   },
   async abandon(_ctx, ref) {
     abandoned.push(ref);
@@ -772,6 +779,37 @@ test("what a store is owed goes with the account: a deleted player's purchases a
   assert.deepEqual(fulfilled, []);
 });
 
+test("a checkout the store refuses for what the player sent leaves no order; one that failed on the store's side is kept as failed", async (t) => {
+  t.after(() => (webRefusal = undefined));
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const start = () => call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } });
+  const states = async () => (await call(app, "GET", "/api/player/purchases", { session: alice.session, scope: "editor" })).body.orders.map((o: any) => o.state);
+  webRefusal = new PaymentError(400, "currency_unavailable", "No price in that currency");
+  for (let i = 0; i < 3; i++) assert.deepEqual([(await start()).body.code, await states()], ["currency_unavailable", []]);
+  webRefusal = new PaymentError(502, "store_unavailable", "The store did not answer");
+  assert.deepEqual([(await start()).body.code, await states()], ["store_unavailable", ["failed"]]);
+  webRefusal = undefined;
+  assert.deepEqual([(await start()).status, await states()], [200, ["pending", "failed"]]);
+});
+
+test("a project's checkouts have a budget all its players share, and another project's is its own", async () => {
+  const { app } = setup({ limits: { checkoutsPerProjectPerMinute: 2 } });
+  await configure(app);
+  await configure(app, "staging");
+  const start = async (device: string, scope = "editor") => {
+    const player = await signIn(app, device, scope);
+    return call(app, "POST", "/api/player/purchases/checkout", { session: player.session, scope, body: { provider: "fake-web", product: "gems_500" } });
+  };
+  assert.deepEqual([(await start("alice")).status, (await start("bob")).status], [200, 200]);
+  const refused = await start("carol", "staging");
+  assert.deepEqual([refused.status, refused.body.code], [429, "rate_limited"]);
+  assert.match(refused.body.error, /checkouts started in this project/);
+  // A receipt is money taken already: it is never held back by it.
+  assert.equal((await redeem(app, await signIn(app, "dave"), { tx: "a" })).status, 200);
+});
+
 test("purchases have a budget of their own on top of the player's", async () => {
   const { app } = setup({ limits: { purchasesPerMinute: 2 } });
   await configure(app);
@@ -1309,6 +1347,110 @@ test("a second payment on one checkout is an order of its own: granted, and neve
   const { orders } = (await call(app, "GET", "/api/player/purchases", { session: alice.session, scope: "editor" })).body;
   assert.deepEqual(orders.map((o: any) => [o.transactionId, o.state]).sort(), [["cs_a", "granted"], ["cs_b", "granted"]]);
   assert.equal(await gemsOf(app, alice), 1000);
+});
+
+test("a payment that is not what its checkout asked for is kept as paid and never granted by itself; the game's server may accept it", async (t) => {
+  t.after(() => (webAsked = undefined));
+  const { app } = setup({ limits: { purchasesPerMinute: 100 } });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  let paidWith = 0;
+  const buy = async (asked: CheckoutAsked, charged: VerifiedPayment["charged"]) => {
+    webAsked = asked;
+    const orderId = (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+    const payment: VerifiedPayment = { transactionId: `tx_${++paidWith}`, orderId, sandbox: false, quantity: 1, paid: { amount: 1, currency: "USD" }, ...(charged ? { charged } : {}) };
+    const pay = () => notify(app, webhookId, [{ type: "paid", orderId, payment }]);
+    assert.equal((await pay()).status, 200);
+    const read = (await call(app, "GET", `/api/player/purchases/${orderId}`, { session: alice.session, scope: "editor" })).body;
+    return { orderId, pay, read, transactionId: payment.transactionId };
+  };
+  const price: CheckoutAsked = { sandbox: false, price: { amount: 499, currency: "USD" } };
+  const sku: CheckoutAsked = { sandbox: false, sku: "gems" };
+  // What was asked for, however else the store describes it.
+  assert.equal((await buy(price, { price: { amount: 499, currency: "USD" }, items: null })).read.order.state, "granted");
+  assert.equal((await buy(sku, { price: { amount: 5, currency: "BRL" }, items: [{ sku: "gems", quantity: 1 }] })).read.order.state, "granted");
+  assert.equal(await gemsOf(app, alice), 1000);
+  // Anything else, or a store that does not say.
+  for (const [asked, charged] of [
+    [price, { price: { amount: 1, currency: "USD" }, items: null }],
+    [price, { price: { amount: 499, currency: "VND" }, items: null }],
+    [price, { price: null, items: null }],
+    [price, undefined],
+    [sku, { price: { amount: 499, currency: "USD" }, items: [{ sku: "cheap", quantity: 1 }] }],
+    [sku, { price: null, items: [{ sku: "gems", quantity: 2 }] }],
+    [sku, { price: null, items: [{ sku: "gems", quantity: 1 }, { sku: "cheap", quantity: 1 }] }],
+    [sku, { price: null, items: null }],
+  ] as const) {
+    const { read, pay, orderId } = await buy(asked, charged as VerifiedPayment["charged"]);
+    assert.deepEqual([read.order.state, read.grantRefused?.code, "asked" in read.order], ["paid", "payment_mismatch", false], JSON.stringify([asked, charged, read]));
+    assert.equal((await pay()).status, 200, "heard again: the same");
+    assert.equal((await call(app, "GET", `/api/player/purchases/${orderId}`, { session: alice.session, scope: "editor" })).body.order.state, "paid");
+  }
+  assert.equal(await gemsOf(app, alice), 1000, "none of them granted");
+
+  const { orderId, pay } = await buy(price, { price: { amount: 1, currency: "USD" }, items: null });
+  const grant = (body?: unknown) => call(app, "POST", `${alice.server}/purchases/${orderId}/grant`, { key: SECRET, scope: "editor", body });
+  assert.deepEqual([(await grant()).body.order.state, (await grant({})).body.grantRefused.code], ["paid", "payment_mismatch"]);
+  assert.deepEqual((await grant({ acceptAmount: "yes" })).body.code, "invalid_body");
+  assert.deepEqual((await grant({ accept: true })).body.code, "unknown_field");
+  assert.equal((await grant({ acceptAmount: true })).body.order.state, "granted");
+  assert.equal(await gemsOf(app, alice), 1500);
+  // The store says it again after the server accepted it: once.
+  assert.equal((await pay()).status, 200);
+  assert.deepEqual([(await grant({ acceptAmount: true })).body.order.state, await gemsOf(app, alice)], ["granted", 1500]);
+
+  // One the studio does not accept is refunded at the store, and nothing is taken back.
+  const refused = await buy(price, { price: { amount: 1, currency: "USD" }, items: null });
+  assert.equal((await notify(app, webhookId, [{ type: "refunded", transactionId: refused.transactionId }])).status, 200);
+  assert.equal((await call(app, "GET", `/api/player/purchases/${refused.orderId}`, { session: alice.session, scope: "editor" })).body.order.state, "refunded");
+  assert.equal(await gemsOf(app, alice), 1500);
+});
+
+test("a second payment on one checkout is held to what the checkout asked for too", async (t) => {
+  t.after(() => (webAsked = undefined));
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  webAsked = { sandbox: false, price: { amount: 499, currency: "USD" } };
+  const orderId = (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+  const pay = (transactionId: string, amount: number) =>
+    notify(app, webhookId, [{ type: "paid", orderId, payment: { transactionId, orderId, sandbox: false, quantity: 1, charged: { price: { amount, currency: "USD" }, items: null } } }]);
+  for (const [tx, amount] of [["a", 499], ["b", 1], ["b", 1], ["c", 499]] as const) assert.equal((await pay(tx, amount)).status, 200);
+  const { orders } = (await call(app, "GET", "/api/player/purchases", { session: alice.session, scope: "editor" })).body;
+  assert.deepEqual(orders.map((o: any) => [o.transactionId, o.state]).sort(), [["a", "granted"], ["b", "paid"], ["c", "granted"]]);
+  assert.equal(await gemsOf(app, alice), 1000);
+});
+
+test("a right payment after a wrong one on the same checkout is granted, not dropped", async (t) => {
+  t.after(() => (webAsked = undefined));
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  webAsked = { sandbox: false, price: { amount: 499, currency: "USD" } };
+  const orderId = (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+  for (const [transactionId, amount] of [["wrong", 1], ["right", 499], ["right", 499]] as const) {
+    const payment = { transactionId, orderId, sandbox: false, quantity: 1, charged: { price: { amount, currency: "USD" }, items: null } };
+    assert.equal((await notify(app, webhookId, [{ type: "paid", orderId, payment }])).status, 200);
+  }
+  const { orders } = (await call(app, "GET", "/api/player/purchases", { session: alice.session, scope: "editor" })).body;
+  assert.deepEqual(orders.map((o: any) => [o.transactionId, o.state]).sort(), [["right", "granted"], ["wrong", "paid"]]);
+  assert.equal(await gemsOf(app, alice), 500);
+});
+
+test("a checkout opened in a store's sandbox never grants in production, whatever its notice or the settings say later", async (t) => {
+  t.after(() => (webAsked = undefined));
+  const { app } = setup();
+  await configure(app, "production");
+  const alice = await signIn(app, "alice", "production");
+  webAsked = { sandbox: true, price: { amount: 499, currency: "USD" } };
+  const orderId = (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+  const payment: VerifiedPayment = { transactionId: "tx", orderId, sandbox: false, quantity: 1, charged: { price: { amount: 499, currency: "USD" }, items: null } };
+  assert.equal((await notify(app, await webhookIdOf(app, "fake-web", "production"), [{ type: "paid", orderId, payment }])).status, 200);
+  assert.equal((await call(app, "GET", `/api/player/purchases/${orderId}`, { session: alice.session })).body.order.state, "failed");
+  assert.equal(await gemsOf(app, alice), 0);
 });
 
 test("an abandoned web checkout gives its place back once the store has closed its page, and never before", async () => {

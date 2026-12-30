@@ -11,12 +11,16 @@ import {
   type InventoryChange,
   type InventoryOperation,
   type OrderCompletion,
+  type OrderFilter,
   type OrderLine,
   type OrderPaymentResult,
+  type OrderRecord,
   type OrderState,
   type PaymentOrder,
+  type RecordedPayment,
   type WriteFence,
 } from "../ports.ts";
+import type { CheckoutAsked, VerifiedPayment } from "./types.ts";
 import { MAX_ITEM_COUNT, type InventoryHistoryDraft } from "../items.ts";
 
 /** An order id: `ord_` and 16 random bytes, base64url. */
@@ -61,11 +65,59 @@ export function transactionLedgerOf(ownerId: string): { key: string; prefix: str
   return scoped ? { key: `project:${scoped[1]}:scopes`, prefix: `project:${scoped[1]}:scope:` } : { key: ownerId, prefix: null };
 }
 
-/** An order as a store keeps it: whose, and the fence of the write that wrote it last. */
-export interface StoredOrder extends PaymentOrder {
-  playerId: string;
+/** An order as a store keeps it: whose, what is kept with it (`OrderRecord`), and the fence of the write that wrote it last. */
+export interface StoredOrder extends OrderRecord {
   generation: string;
   writeId: string;
+}
+
+/** A checkout's order as `createOrder` first stores it. */
+export function newStoredOrder(order: PaymentOrder, playerId: string, options: { asked?: string } & WriteFence): StoredOrder {
+  return { ...publicOrder(order), state: "pending", playerId, asked: options.asked ?? null, problem: null, generation: options.generation ?? "", writeId: options.writeId ?? "" };
+}
+
+/** A pending order changed (`updateOrder`): what the change names, and the write that made it. */
+export function changedOrder(order: StoredOrder, change: { storeRef?: string; asked?: string; state?: "failed" }, options: { at: string } & WriteFence): StoredOrder {
+  return {
+    ...order,
+    storeRef: change.storeRef ?? order.storeRef,
+    asked: change.asked ?? order.asked,
+    state: change.state ?? order.state,
+    updatedAt: options.at,
+    writeId: options.writeId ?? order.writeId,
+  };
+}
+
+/** The order as `ordersOf` answers it, its state read at `at`: with whose it is and what no player reads. */
+export function orderRecord(o: StoredOrder, at: string): OrderRecord {
+  return { ...publicOrder(o, at), playerId: o.playerId, asked: o.asked, problem: o.problem };
+}
+
+/** Whether an order is one `ordersOf` was asked for (`OrderFilter`, its `limit` apart). */
+export function matchesFilter(o: StoredOrder, filter: OrderFilter): boolean {
+  const { before } = filter;
+  return (
+    (filter.id === undefined || o.id === filter.id) &&
+    (filter.state === undefined || orderStateAt(o, filter.at) === filter.state) &&
+    (filter.provider === undefined || o.provider === filter.provider) &&
+    (filter.transactionId === undefined || o.transactionId === filter.transactionId) &&
+    (filter.playerId === undefined || o.playerId === filter.playerId) &&
+    (before === undefined || o.createdAt < before.createdAt || (o.createdAt === before.createdAt && o.id < before.id))
+  );
+}
+
+/** Why a paid order waits when what was paid is not what its checkout asked for: never granted by itself. */
+export const PAYMENT_MISMATCH = "payment_mismatch";
+
+/**
+ * Whether what the store says it charged for is what the checkout asked it to (`CheckoutAsked`): the very price, or one
+ * of the very item and nothing else. Nothing asked (a store that says no such thing) is nothing to hold it to; asked and
+ * not said is no.
+ */
+export function paidAsAsked(asked: CheckoutAsked | null, charged: VerifiedPayment["charged"]): boolean {
+  if (asked?.price && (charged?.price?.amount !== asked.price.amount || charged.price.currency !== asked.price.currency)) return false;
+  const only = charged?.items?.length === 1 ? charged.items[0] : undefined;
+  return !asked?.sku || (only?.sku === asked.sku && only.quantity === 1);
 }
 
 /** How an order's state reads at `at`: a pending one older than `ORDER_PENDING_MS` is `failed`. */
@@ -161,7 +213,7 @@ function takesPayment(order: Pick<PaymentOrder, "state" | "transactionId">): boo
  */
 export function planPayment(
   found: { byId: StoredOrder | null; byTransaction: StoredOrder | null; marked: boolean },
-  payment: { transactionId: string; sandbox: boolean; paid: { amount: number; currency: string } | null },
+  payment: RecordedPayment,
   context: { playerId: string; at: string } & WriteFence
 ): { refused: Exclude<OrderPaymentResult, { ok: true }> } | { write: StoredOrder } | { same: PaymentOrder } {
   const { playerId, at, generation, writeId } = context;
@@ -184,6 +236,7 @@ export function planPayment(
       transactionId: payment.transactionId,
       sandbox: payment.sandbox,
       paid: payment.paid,
+      problem: payment.problem ?? null,
       updatedAt: at,
       generation: generation ?? order.generation,
       writeId: writeId ?? order.writeId,
@@ -234,7 +287,14 @@ export function planOrder(
   const ours = (o: StoredOrder) => o.playerId === playerId && (generation === undefined || o.generation === generation);
   const late = (o: StoredOrder | null) => o !== null && o.playerId === playerId && generation !== undefined && isNewerGeneration(o.generation, generation);
   if (late(found.byId) || late(found.byTransaction)) throw new FencedError();
-  const stamp = (o?: StoredOrder) => ({ playerId, generation: generation ?? o?.generation ?? "", writeId: writeId ?? o?.writeId ?? "" });
+  // Granted or refunded, nothing is wrong with it any more (`problem`).
+  const stamp = (o?: StoredOrder) => ({
+    playerId,
+    asked: o?.asked ?? null,
+    problem: null,
+    generation: generation ?? o?.generation ?? "",
+    writeId: writeId ?? o?.writeId ?? "",
+  });
 
   if (step.kind === "refund") {
     if (context.operations.length > 0) throw new Error("a refund decides its own operations");

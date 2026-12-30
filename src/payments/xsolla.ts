@@ -28,6 +28,7 @@ import { currencyDecimals } from "./currency.ts";
 import {
   PaymentError,
   storeJson,
+  type CheckoutAsked,
   type CheckoutOrder,
   type CheckoutStarted,
   type PaymentHttpRequest,
@@ -199,6 +200,7 @@ async function checkout(ctx: ProviderContext, order: CheckoutOrder): Promise<Che
   const sku = order.product.store.sku;
   const country = order.input.country;
   let request: PaymentHttpRequest;
+  const asked: CheckoutAsked = { sandbox: settings.sandbox };
   if (typeof sku === "string") {
     if (!SKU_RE.test(sku)) throw new PaymentError(503, "payments_unavailable", "this product's Xsolla entry is invalid");
     // The Store needs the player's country (or their IP, which we never forward) to price the item.
@@ -206,6 +208,7 @@ async function checkout(ctx: ProviderContext, order: CheckoutOrder): Promise<Che
       throw new PaymentError(400, "country_required", "an Xsolla Store purchase needs the player's country");
     }
     const currency = order.input.currency;
+    asked.sku = sku;
     request = {
       method: "POST",
       url: `${STORE_API}/v3/project/${settings.projectId}/admin/payment/token`,
@@ -222,6 +225,7 @@ async function checkout(ctx: ProviderContext, order: CheckoutOrder): Promise<Che
     };
   } else {
     const { currency, minor } = chooseCurrency(order);
+    asked.price = { amount: minor, currency };
     request = {
       method: "POST",
       url: `${MERCHANT_API}/merchants/${settings.merchantId}/token`,
@@ -275,6 +279,7 @@ async function checkout(ctx: ProviderContext, order: CheckoutOrder): Promise<Che
   return {
     next: { type: "open_url", url: `${base}${encodeURIComponent(token)}` },
     abandonRef: token,
+    asked,
     ...(Number.isSafeInteger(orderId) && (orderId as number) > 0 ? { storeRef: String(orderId) } : {}),
   };
 }
@@ -342,37 +347,67 @@ function transactionIdOf(transaction: unknown): string | undefined {
   return Number.isSafeInteger(id) && (id as number) > 0 ? String(id) : undefined;
 }
 
-function paidOf(details: unknown): { amount: number; currency: string } | undefined {
-  const payment = isObject(details) ? details.payment : undefined;
-  if (!isObject(payment)) return undefined;
-  const { amount, currency } = payment;
+/** An `{ amount, currency }` of a notification in minor units. The amount is a number, or in an order's parts text ("4.99"). */
+function moneyOf(value: unknown): { amount: number; currency: string } | undefined {
+  if (!isObject(value)) return undefined;
+  const { currency } = value;
+  const amount = typeof value.amount === "string" && /^[0-9]{1,12}(\.[0-9]{1,8})?$/.test(value.amount) ? Number(value.amount) : value.amount;
   if (typeof currency !== "string" || !CURRENCY_RE.test(currency)) return undefined;
   if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || amount > 1e12) return undefined;
   return { amount: toMinor(amount, currency), currency };
 }
 
-/** A payment: our order from the external id we gave, Xsolla's transaction id, sandbox or not, what was paid. */
-function paidEvent(
-  billing: Record<string, unknown>,
-  sandbox: boolean
-): { event: WebhookEvent } | { reason: string } {
+/** The Store items of an order, or null when the notice names none or one cannot be read. */
+function itemsOf(value: unknown): { sku: string; quantity: number }[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  const items = [];
+  for (const item of value) {
+    if (!isObject(item) || typeof item.sku !== "string" || !SKU_RE.test(item.sku) || !Number.isSafeInteger(item.quantity)) return null;
+    items.push({ sku: item.sku, quantity: item.quantity as number });
+  }
+  return items;
+}
+
+/**
+ * What Xsolla charged for (`VerifiedPayment.charged`): the checkout's own price as a `payment` carries it
+ * (`purchase.checkout`), or the order's of a combined `order_paid`. `payment_details` is what the player's method paid,
+ * in its own currency, with taxes: it is kept for the record and never compared.
+ */
+function chargedOf(payload: Record<string, unknown>, billing: Record<string, unknown>): VerifiedPayment["charged"] {
+  const checkout = isObject(billing.purchase) ? billing.purchase.checkout : undefined;
+  return { price: moneyOf(checkout) ?? moneyOf(payload.order) ?? null, items: itemsOf(payload.items) };
+}
+
+/** Our order id in `custom_parameters`, as our checkout sent it. */
+function customOrderOf(part: Record<string, unknown>): string | undefined {
+  const id = isObject(part.custom_parameters) ? part.custom_parameters.purrnet_order : undefined;
+  return typeof id === "string" && ORDER_ID_RE.test(id) ? id : undefined;
+}
+
+/**
+ * A payment: our order, Xsolla's transaction id, sandbox or not, what was paid and what for. Checked against
+ * developers.xsolla.com on 2026-12-30, not yet against a real notification: `custom_parameters` is beside `billing` in
+ * a combined notice, and `dry_run` is 1 for a test payment and left out of a real one.
+ */
+function paidEvent(payload: Record<string, unknown>, billing: Record<string, unknown>): { event: WebhookEvent } | { reason: string } {
   const transaction = billing.transaction;
   const transactionId = transactionIdOf(transaction);
-  if (transactionId === undefined) return { reason: "payment without a transaction id" };
-  // Our order id, as our checkout sent it (`custom_parameters`), or as the external id a project may use instead.
-  const custom = isObject(billing.custom_parameters) ? billing.custom_parameters.purrnet_order : undefined;
-  const external = isObject(transaction) ? transaction.external_id : undefined;
-  const orderId = typeof custom === "string" && ORDER_ID_RE.test(custom) ? custom : external;
+  if (!isObject(transaction) || transactionId === undefined) return { reason: "payment without a transaction id" };
+  // Or the external id, which a project may use instead.
+  const orderId = customOrderOf(payload) ?? customOrderOf(billing) ?? transaction.external_id;
   if (typeof orderId !== "string" || !ORDER_ID_RE.test(orderId)) return { reason: "payment not for one of our orders" };
-  const dryRun = isObject(transaction) && transaction.dry_run === 1;
-  const paid = paidOf(billing.payment_details);
+  // Anything but an absent or zero `dry_run` is a test: read wrong, a test payment would grant real items.
+  const { dry_run: dryRun } = transaction;
+  const testOrder = isObject(payload.order) && payload.order.mode === "sandbox";
+  const paid = moneyOf(isObject(billing.payment_details) ? billing.payment_details.payment : undefined);
   const payment: VerifiedPayment = {
     transactionId,
     orderId,
     storeProductId: orderId,
-    sandbox: sandbox || dryRun,
+    sandbox: testOrder || (dryRun !== undefined && dryRun !== null && dryRun !== 0 && dryRun !== false),
     quantity: 1,
     ...(paid ? { paid } : {}),
+    charged: chargedOf(payload, billing),
   };
   return { event: { type: "paid", orderId, payment } };
 }
@@ -405,7 +440,6 @@ async function webhook(ctx: ProviderContext, body: Buffer, headers: Headers): Pr
       return refused(400, "notification for another project");
     }
   }
-  const settingsSandbox = ctx.settings.sandbox === "true" || (!ctx.settings.sandbox && !ctx.production);
 
   switch (payload.notification_type) {
     case "user_validation": {
@@ -421,9 +455,7 @@ async function webhook(ctx: ProviderContext, body: Buffer, headers: Headers): Pr
       if (payload.notification_type === "order_paid" && billing === payload) {
         return { ok: true, events: [], reply: NO_CONTENT };
       }
-      const order = payload.order;
-      const sandbox = settingsSandbox || (isObject(order) && order.mode === "sandbox");
-      const read = paidEvent(billing, sandbox);
+      const read = paidEvent(payload, billing);
       if ("reason" in read) return { ok: true, events: [], reply: INVALID_PARAMETER };
       return { ok: true, events: [read.event], reply: NO_CONTENT };
     }
