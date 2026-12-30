@@ -7,6 +7,7 @@
 // (`Stripe-Signature: t=...,v1=...`, HMAC-SHA256 over `${t}.${body}`, unknown entries ignored), the balance.
 
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { currencyDecimals, fromStoreAmount, toStoreAmount } from "./currency.ts";
 import {
   PaymentError,
   storeJson,
@@ -102,6 +103,14 @@ async function stripeCall(
   return body;
 }
 
+// Where Stripe's unit is not the currency's own smallest one (docs.stripe.com/currencies): the króna and the Ugandan
+// shilling are taken as if they had two decimals, the ariary as if it had none.
+const STRIPE_DECIMALS: Readonly<Record<string, number>> = { ISK: 2, UGX: 2, MGA: 0 };
+
+function stripeDecimals(currency: string): number {
+  return Object.hasOwn(STRIPE_DECIMALS, currency) ? STRIPE_DECIMALS[currency] : currencyDecimals(currency);
+}
+
 /** The currency to charge in: the client's choice when the product has it, else USD, EUR, GBP, then any. */
 function pickCurrency(prices: ProductPrices, wanted: unknown): string {
   if (typeof wanted === "string") {
@@ -133,10 +142,14 @@ function lineItem(order: CheckoutOrder): [string, string][] {
   if (!Number.isSafeInteger(amount) || amount < 1) {
     throw new PaymentError(400, "currency_unavailable", "This product has no valid price in that currency");
   }
+  const unitAmount = toStoreAmount(amount, currency, stripeDecimals(currency));
+  if (unitAmount === null) {
+    throw new PaymentError(400, "currency_unavailable", "Stripe cannot charge this product's price in that currency exactly");
+  }
   const item: [string, string][] = [
     ["line_items[0][quantity]", "1"],
     ["line_items[0][price_data][currency]", currency.toLowerCase()],
-    ["line_items[0][price_data][unit_amount]", String(amount)],
+    ["line_items[0][price_data][unit_amount]", String(unitAmount)],
     ["line_items[0][price_data][product_data][name]", order.product.title],
   ];
   // Stripe refuses an empty description, so it is only sent when there is one.
@@ -260,7 +273,7 @@ function paidEvent(session: Json, eventLivemode: unknown): WebhookEvent[] {
   const currency = session.currency;
   const paid =
     Number.isSafeInteger(amount) && (amount as number) >= 0 && typeof currency === "string" && CURRENCY.test(currency)
-      ? { amount: amount as number, currency: currency.toUpperCase() }
+      ? { amount: fromStoreAmount(amount as number, currency.toUpperCase(), stripeDecimals(currency.toUpperCase())), currency: currency.toUpperCase() }
       : undefined;
   return [
     {

@@ -17,6 +17,7 @@
 // partner.steamgames.com/doc/webapi_overview/auth), never in a URL, and never in a message.
 
 import { createHash } from "node:crypto";
+import { fromStoreAmount, toStoreAmount } from "./currency.ts";
 import {
   namedField,
   PaymentError,
@@ -31,6 +32,8 @@ import {
   type VerifiedPayment,
 } from "./types.ts";
 
+/** Steam counts hundredths of every currency, the yen and the won too (partner.steamgames.com, "Supported Currencies"). */
+const STEAM_DECIMALS = 2;
 const STEAM_HOST = "https://partner.steam-api.com";
 
 /**
@@ -278,7 +281,7 @@ function paymentOf(params: Record<string, unknown>, product: PaymentProduct, ord
   }
   const currency = typeof params.currency === "string" && CURRENCY_RE.test(params.currency) ? params.currency : null;
   const payment: VerifiedPayment = { transactionId, orderId, sandbox: s.sandbox, quantity: 1 };
-  if (items.length > 0 && amount >= 0 && currency) payment.paid = { amount, currency };
+  if (items.length > 0 && amount >= 0 && currency) payment.paid = { amount: fromStoreAmount(amount, currency, STEAM_DECIMALS), currency };
   return payment;
 }
 
@@ -384,6 +387,9 @@ export const steamProvider: PaymentProvider = {
       throw new PaymentError(409, "currency_unavailable", `The product has no price in ${currency}, the player's Steam currency`);
     }
 
+    const amount = toStoreAmount(price, currency, STEAM_DECIMALS);
+    if (amount === null) throw new PaymentError(409, "currency_unavailable", `Steam cannot charge the product's price in ${currency} exactly: it takes hundredths`);
+
     const orderId = steamOrderId(order.id);
     const started = readMicroTxn(
       await post(ctx, s, `/${microTxn(s)}/InitTxn/v3/`, {
@@ -395,7 +401,7 @@ export const steamProvider: PaymentProvider = {
         currency,
         "itemid[0]": steamItemId(order.product.id),
         "qty[0]": "1",
-        "amount[0]": String(price),
+        "amount[0]": String(amount),
         "description[0]": order.product.title.slice(0, MAX_DESCRIPTION),
         ...session,
       })
