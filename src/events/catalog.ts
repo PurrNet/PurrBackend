@@ -83,6 +83,25 @@ export const EVENT_TYPES: readonly EventTypeDefinition[] = [
     },
   },
   {
+    type: "payment.stuck",
+    title: "A payment could not be granted",
+    description:
+      "The store took a player's money and the items were not granted: the purchase is kept as paid. Its grant is tried " +
+      "again when the player's game reads it; payment.paid follows once it lands. Raised once per purchase.",
+    entity: false,
+    grant: true,
+    fields: {
+      provider: { type: "string", description: "The payment provider." },
+      product: { type: "string", description: "The product's name in the catalog." },
+      orderId: { type: "string", description: "The order's id." },
+      reason: {
+        type: "string",
+        description: "Why: an error code, such as stack_limit, product_limit, product_unavailable, or payment_mismatch (what was paid is not what was asked for: your server accepts or refunds it).",
+      },
+      ...PAYMENT_FIELDS,
+    },
+  },
+  {
     type: "payment.refunded",
     title: "A payment was refunded",
     description: "A store reported that a paid order was refunded.",

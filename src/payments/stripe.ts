@@ -60,6 +60,9 @@ function isObject(value: unknown): value is Json {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** What every call here needs of a restricted key: checkouts, the webhook endpoint made on save, the Test button. */
+const RESTRICTED_KEY_NEEDS = "a restricted key needs Checkout Sessions (write), Webhook Endpoints (write) and Balance (read)";
+
 function secretKey(ctx: ProviderContext): string {
   const key = ctx.settings.secretKey;
   if (!key || !new RegExp(`^(?:${SECRET_KEY_PATTERN})$`).test(key)) {
@@ -380,7 +383,18 @@ async function setup(ctx: ProviderContext): Promise<{ settings: Record<string, s
     ["description", "PurrNet Backend payments"],
     [`metadata[${ENDPOINT_MARK}]`, "1"],
   ];
-  const created = await stripeCall(ctx, "POST", "/webhook_endpoints", { form });
+  let created: Json;
+  try {
+    created = await stripeCall(ctx, "POST", "/webhook_endpoints", { form });
+  } catch (error) {
+    if (error instanceof PaymentError && /HTTP 401/.test(error.message)) {
+      throw new PaymentError(400, "settings_refused", "Stripe refused the secret key: copy it again from Developers > API keys in Stripe. Nothing was saved");
+    }
+    if (error instanceof PaymentError && /HTTP 403/.test(error.message)) {
+      throw new PaymentError(400, "settings_refused", `Stripe accepted the key, but it may not make the webhook endpoint: ${RESTRICTED_KEY_NEEDS}. Nothing was saved`);
+    }
+    throw error;
+  }
   const secret = created.secret;
   const createdId = created.id;
   // Without the new endpoint's own id, `retire` could not tell it from the old ones.
@@ -414,7 +428,7 @@ async function testSettings(ctx: ProviderContext): Promise<{ ok: true; message: 
     if (error instanceof PaymentError && error.status === 503) return { ok: false, message: "No valid Stripe secret key is set." };
     if (error instanceof PaymentError && /HTTP 401/.test(error.message)) return { ok: false, message: "Stripe refused the secret key." };
     if (error instanceof PaymentError && /HTTP 403/.test(error.message)) {
-      return { ok: false, message: "Stripe accepted the key, but it may not read the balance (a restricted key)." };
+      return { ok: false, message: `Stripe accepted the key, but it may not read the balance: ${RESTRICTED_KEY_NEEDS}.` };
     }
     return { ok: false, message: "Stripe could not be reached or answered something unexpected." };
   }
@@ -440,7 +454,7 @@ export const stripeProvider: PaymentProvider = {
     {
       name: "secretKey",
       title: "Secret key",
-      description: "Your Stripe secret key (sk_live_... or sk_test_...) or a restricted key (rk_...). A test key takes test payments, which are never granted in the production scope.",
+      description: "Your Stripe secret key (sk_live_... or sk_test_...) or a restricted key (rk_...) with Checkout Sessions (write), Webhook Endpoints (write) and Balance (read). A test key takes test payments, which are never granted in the production scope.",
       secret: true,
       required: true,
       pattern: SECRET_KEY_PATTERN,

@@ -490,6 +490,19 @@ test("setup refuses an answer without a signing secret", async () => {
   await assert.rejects(stripeProvider.setup!(context(stripe.http)), (error: unknown) => error instanceof PaymentError && error.status === 502);
 });
 
+test("a key Stripe refuses, or a restricted one that may not make webhooks, is said in plain words when the settings are saved", async () => {
+  for (const [status, said] of [[401, /refused the secret key/], [403, /Checkout Sessions.*write.*Webhook Endpoints.*write.*Balance.*read/i]] as const) {
+    const stripe = fakeStripe(() => ({ status, body: { error: { message: `key ${SECRET_KEY}` } } }));
+    await assert.rejects(stripeProvider.setup!(context(stripe.http)), (error: unknown) => {
+      assert.ok(error instanceof PaymentError);
+      assert.deepEqual([error.status, error.code], [400, "settings_refused"]);
+      assert.match(error.message, said);
+      assert.ok(!error.message.includes(SECRET_KEY));
+      return true;
+    });
+  }
+});
+
 test("the Test button proves the key with the balance and says which mode it is in", async () => {
   const stripe = fakeStripe((request) =>
     request.method === "GET" && request.url === "https://api.stripe.com/v1/balance" ? { status: 200, body: { object: "balance", livemode: false } } : undefined

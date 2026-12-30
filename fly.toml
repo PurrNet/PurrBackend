@@ -31,7 +31,8 @@ kill_timeout = "10s"
   # Where stores reach this service: payment webhook URLs and the web checkout's return page. The sealing key is a
   # secret: PURR_BACKEND_SEALING_KEY, or its older name PURR_BACKEND_PAYMENTS_KEY; without either, every payment and
   # functions route answers 503. Payments are off here whatever the key: PURR_BACKEND_PAYMENTS is not set; set it to
-  # "on" to take paid purchases.
+  # "on" to take paid purchases. To stop them later set "closing", never unset it: unset turns the stores' notifications
+  # away too, so a player who just paid gets nothing. PURR_BACKEND_PAYMENTS_PROVIDERS names the stores that may sell.
   PURR_BACKEND_PUBLIC_URL = "https://backend.purrnet.dev"
   # PurrNet-hosted functions in the hosting account (infra/, stack PurrHosting). Secrets:
   # PURR_BACKEND_HOSTING_ACCESS_KEY_ID / _SECRET_ACCESS_KEY (IAM user purr-backend-invoker) and PURR_BACKEND_EGRESS_KEY

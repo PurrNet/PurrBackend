@@ -554,8 +554,14 @@ export function createAdminTools(client: BackendClient): Tool[] {
 
     tool("delete_payment_provider", "Remove a payment provider's settings",
       "Removes a payment provider's settings and secrets from a scope: games there can no longer buy through it, and " +
-        "the secrets must be pasted again to switch it back on. Orders already made stay. Always previews first, in every scope.",
-      schema({ scope: SCOPE, provider: PROVIDER, confirm: CONFIRM }, ["scope", "provider"]), "destructive",
+        "the secrets must be pasted again to switch it back on. Orders already made stay. Refused (purchases_open) while a " +
+        "purchase there is still open: its payment could never be granted. Always previews first, in every scope.",
+      schema({
+        scope: SCOPE,
+        provider: PROVIDER,
+        force: { type: "boolean", description: "Remove it although a purchase is open: a player who pays then gets nothing. Only when the user says so." },
+        confirm: CONFIRM,
+      }, ["scope", "provider"]), "destructive",
       async (args) => {
         const scope = scopeOf(args);
         const provider = segment(args.provider);
@@ -563,7 +569,7 @@ export function createAdminTools(client: BackendClient): Tool[] {
           const current = await call("GET", `/api/admin/payments/${provider}`, { scope });
           return preview(scope, { provider: args.provider, current }, "Its settings and secrets would be removed for good; purchases through it stop.");
         }
-        return written(await call("DELETE", `/api/admin/payments/${provider}`, { scope }));
+        return written(await call("DELETE", `/api/admin/payments/${provider}${args.force === true ? "?force=true" : ""}`, { scope }));
       }),
 
     tool("test_payment_provider", "Check a payment provider's settings with its store",
@@ -746,7 +752,7 @@ export function createAdminTools(client: BackendClient): Tool[] {
 
     tool("get_events_schema", "Read the events and the rules' schema",
       "The event types rules can wait for and analytics can send (stat.changed, inventory.changed, payment.paid, " +
-        "payment.refunded, trade.done, friend.added, player.active, player.deleted, and a game server's custom.<name>), " +
+        "payment.stuck, payment.refunded, trade.done, friend.added, player.active, player.deleted, and a game server's custom.<name>), " +
         "each with its data fields, and the JSON Schema of a scope's rules. Read it before set_rules or set_analytics.",
       schema({}, []), "read",
       async () => ({

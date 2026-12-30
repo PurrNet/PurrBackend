@@ -3008,12 +3008,22 @@ export interface HostingNotices {
 }
 
 /**
- * What operators are told (the website posts its ops alert): a project's stored data at 80% or 100% of its bound, or
- * the database at 80% or 100% of its capacity. Numbers and the project id only, never anything stored.
+ * What operators are told (the website posts its ops alert): a project's stored data at 80% or 100% of its bound,
+ * the database at 80% or 100% of its capacity, or payments of a project's store going wrong. Numbers and the project id
+ * only, never anything stored.
  */
 export type OpsNotice =
   | { kind: "project_data"; projectId: string; bytes: number; maxBytes: number; level: 80 | 100 }
-  | { kind: "database_size"; bytes: number; capacityBytes: number; level: 80 | 100 };
+  | { kind: "database_size"; bytes: number; capacityBytes: number; level: 80 | 100 }
+  | { kind: "payments"; projectId: string; provider: string; problem: PaymentsProblem };
+
+/**
+ * - `mismatch`: a payment was not what its checkout asked for (a store's notice read wrong, or tampering).
+ * - `store_failing`: the store keeps failing or answering something unexpected.
+ * - `notifications_refused`: notifications keep failing the store's signature check (a wrong secret: nothing is granted).
+ * - `notifications_failing`: we keep failing to act on notifications that checked out.
+ */
+export type PaymentsProblem = "mismatch" | "store_failing" | "notifications_refused" | "notifications_failing";
 
 /** Sends an `OpsNotice`; true when it was taken. Never throws: a notice is best effort and never fails a write. */
 export interface OpsNotices {

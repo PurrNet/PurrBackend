@@ -28,7 +28,7 @@ import {
   type VerifiedPayment,
   type WebhookEvent,
 } from "../src/payments/types.ts";
-import type { AnalyticsSink, InventoryStore, ObjectStorage, OpsNotices, PaymentSales, PaymentSettingsStore } from "../src/ports.ts";
+import type { AnalyticsSink, InventoryStore, ObjectStorage, OpsNotice, OpsNotices, PaymentSales, PaymentSettingsStore } from "../src/ports.ts";
 
 // The payment routes: orders, the test store, a receipt store and a
 // store's notifications, with fakes standing in for the real stores. Each real provider has its own test file.
@@ -1540,6 +1540,113 @@ test("the dashboard lists purchases without saying whose they are, and can do no
   }
 });
 
+test("a payment kept as paid because its grant was refused raises payment.stuck once, with why", async () => {
+  const sent: { event_name: string; properties: Record<string, unknown> }[] = [];
+  const { app } = setup({ analytics: { send: (_p, _pl, events) => void sent.push(...events), forget: () => {} } });
+  await configure(app);
+  const tracked = await call(app, "PUT", "/api/admin/events/analytics", { key: ADMIN, scope: "editor", body: { version: 1, track: [{ event: "payment.stuck" }, { event: "payment.paid" }] } });
+  assert.equal(tracked.status, 200, tracked.text);
+  const alice = await signIn(app, "alice");
+  assert.equal((await call(app, "POST", `${alice.server}/inventory`, { key: SECRET, scope: "editor", body: { operations: [{ op: "grant", item: "sword", amount: 5 }] } })).status, 200);
+  const orderId = (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "starter" } })).body.order.id as string;
+  const payment: VerifiedPayment = { transactionId: "cs", orderId, sandbox: false, quantity: 1, paid: { amount: 199, currency: "USD" } };
+  for (let i = 0; i < 2; i++) assert.equal((await notify(app, await webhookIdOf(app, "fake-web"), [{ type: "paid", orderId, payment }])).status, 200);
+  assert.equal((await call(app, "GET", `/api/player/purchases/${orderId}`, { session: alice.session, scope: "editor" })).body.order.state, "paid");
+  assert.deepEqual(sent.map((e) => e.event_name), ["payment.stuck"]);
+  const { product, provider, reason, amount, currency, sandbox } = sent[0].properties;
+  assert.deepEqual([product, provider, reason, amount, currency, sandbox, sent[0].properties.order_id ?? sent[0].properties.orderId], ["starter", "fake-web", "stack_limit", 199, "USD", false, orderId]);
+});
+
+test("the operators are told once a day when payments go wrong in a way a studio cannot see: what, where and at which store, and nothing else", async (t) => {
+  t.after(() => ((webAsked = undefined), (webRefusal = undefined)));
+  const sent: OpsNotice[] = [];
+  let taken = true;
+  let at = Date.UTC(2026, 11, 1, 10);
+  const { app } = setup({ now: () => new Date(at), limits: { purchasesPerMinute: 1000 }, opsNotices: { send: async (notice) => (sent.push(notice), taken) } });
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  const start = async () => (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order?.id as string;
+  const settle = () => new Promise((done) => setImmediate(done));
+  const told = async () => (await settle(), sent.splice(0));
+  const notice = (problem: string): unknown => ({ kind: "payments", projectId: "p1", provider: "fake-web", problem });
+
+  // One payment that is not what was asked for: the first is enough, and one the website did not take is told again.
+  webAsked = { sandbox: false, price: { amount: 499, currency: "USD" } };
+  const mismatch = async (transactionId: string) => {
+    const orderId = await start();
+    await notify(app, webhookId, [{ type: "paid", orderId, payment: { transactionId, orderId, sandbox: false, quantity: 1 } }]);
+  };
+  taken = false;
+  await mismatch("a");
+  assert.deepEqual(await told(), [notice("mismatch")]);
+  taken = true;
+  await mismatch("b");
+  await mismatch("c");
+  assert.deepEqual(await told(), [notice("mismatch")]);
+  webAsked = undefined;
+
+  // A store that fails, or notifications that do not check out: a few are nothing, five in a day are told.
+  webRefusal = new PaymentError(502, "store_unavailable", "down");
+  for (let i = 0; i < 4; i++) await start();
+  assert.deepEqual(await told(), []);
+  for (let i = 0; i < 4; i++) await start();
+  assert.deepEqual(await told(), [notice("store_failing")]);
+  webRefusal = new PaymentError(400, "currency_unavailable", "the player's own");
+  for (let i = 0; i < 6; i++) await start();
+  webRefusal = undefined;
+  for (let i = 0; i < 6; i++) await notify(app, webhookId, [], "another-secret");
+  assert.deepEqual(await told(), [notice("notifications_refused")]);
+
+  // The next day counts anew.
+  at += 24 * 60 * 60_000;
+  await notify(app, webhookId, [], "another-secret");
+  assert.deepEqual(await told(), []);
+  for (let i = 0; i < 4; i++) await notify(app, webhookId, [], "another-secret");
+  assert.deepEqual(await told(), [notice("notifications_refused")]);
+});
+
+test("the operators are told when a store's notifications cannot be acted on", async () => {
+  const sent: OpsNotice[] = [];
+  let broken = false;
+  const { app } = setup({
+    opsNotices: { send: async (notice) => (sent.push(notice), true) },
+    wrapInventory: (store) => ({
+      ...store,
+      findOrder: async (...args) => {
+        if (broken) throw new Error("the database is away");
+        return store.findOrder(...args);
+      },
+    }),
+  });
+  await configure(app);
+  const webhookId = await webhookIdOf(app, "fake-web");
+  broken = true;
+  for (let i = 0; i < 5; i++) assert.equal((await notify(app, webhookId, [{ type: "failed", orderId: `ord_${"A".repeat(22)}` }])).status, 500);
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(sent, [{ kind: "payments", projectId: "p1", provider: "fake-web", problem: "notifications_failing" }]);
+});
+
+test("a store's settings are not removed while a purchase there is open, since its payment could never be granted, unless forced", async () => {
+  const { app } = setup();
+  await configure(app);
+  const alice = await signIn(app, "alice");
+  const webhookId = await webhookIdOf(app, "fake-web");
+  const start = async () => (await call(app, "POST", "/api/player/purchases/checkout", { session: alice.session, scope: "editor", body: { provider: "fake-web", product: "gems_500" } })).body.order.id as string;
+  const remove = (query = "") => call(app, "DELETE", `/api/admin/payments/fake-web${query}`, { key: ADMIN, scope: "editor" });
+  const orderId = await start();
+  const refused = await remove();
+  assert.deepEqual([refused.status, refused.body.code], [409, "purchases_open"], refused.text);
+  // Still there: the payment is heard and granted, and then nothing is open any more.
+  assert.equal((await notify(app, webhookId, [{ type: "paid", orderId, payment: { transactionId: "t", orderId, sandbox: false, quantity: 1 } }])).status, 200);
+  assert.equal(await gemsOf(app, alice), 500);
+  // Another provider's open purchase is no reason.
+  assert.equal((await call(app, "DELETE", "/api/admin/payments/fake-receipt", { key: ADMIN, scope: "editor" })).body.deleted, true);
+  await start();
+  assert.equal((await remove("?force=yes")).body.code, "invalid_parameter");
+  assert.equal((await remove("?force=true")).body.deleted, true);
+});
+
 test("an account's export says what each purchase asked for and why one still waits", async (t) => {
   t.after(() => (webAsked = undefined));
   const { app } = setup();
@@ -1829,4 +1936,6 @@ test("the return page of a web checkout is static, and says nothing of the reque
   assert.match(res.headers.get("content-type") ?? "", /text\/html/);
   assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'none'/);
   assert.ok(res.text.includes("return to the game") && !res.text.includes("<script>"));
+  // A store sends a player who cancelled here too.
+  assert.doesNotMatch(res.text, /done|thank|success|complete/i);
 });
