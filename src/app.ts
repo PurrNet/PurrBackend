@@ -143,7 +143,7 @@ import {
 } from "./policy.ts";
 import { cleanName, MAX_NAME_LENGTH, nameKey } from "./names.ts";
 import type { AnalyticsSink, BanStore, HostedComputeMonth, ResolveRequest, TelemetryExport } from "./ports.ts";
-import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
+import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, OrderFilter, OrderRecord, OrderState, PaymentOrder, PaymentSales, PaymentSettingsRecord, PaymentSettingsStore, PaymentsProblem, PolicyStore, UsageMeter } from "./ports.ts";
 import type { HostingLiveAlertStore, HostingNotice, HostingNoticeClaim, HostingNoticeStore, ProjectPurge } from "./ports.ts";
 import { MAX_PENDING_ORDERS, MAX_SCHEDULE_RUNS, ORDER_PENDING_MS } from "./ports.ts";
 import type { ScheduleRun, ScheduleState, ScheduleStore } from "./ports.ts";
@@ -249,18 +249,20 @@ import { DEPLOY_TRUST_SCHEMA, trustedEntry, validateDeployTrust, type DeployTrus
 import { OutboundError, type OutboundHttp, type OutboundRefusal } from "./outbound/http.ts";
 import { openText, sealText } from "./seal.ts";
 import { checkProviders, PAYMENT_PROVIDERS } from "./payments/registry.ts";
-import { newOrderId, ORDER_ID_RE, transactionLedgerOf } from "./payments/orders.ts";
+import { newOrderId, ORDER_ID_RE, paidAsAsked, PAYMENT_MISMATCH, publicOrder, transactionLedgerOf } from "./payments/orders.ts";
 import { openSecrets, sealSecrets } from "./payments/seal.ts";
 import {
   CLIENT_PLATFORMS,
   PaymentError,
   type BuyerTokenFormat,
+  type CheckoutAsked,
   type ClientPlatform,
   type PaymentHttp,
   type PaymentProduct,
   type PaymentProvider,
   type ProviderContext,
   type VerifiedPayment,
+  type WebhookEvent,
 } from "./payments/types.ts";
 import { itemsSchemaFor, type ProductDefinition } from "./items.ts";
 
@@ -388,6 +390,12 @@ export interface Limits {
   tradeWritesPerMinute: number;
   /** Purchases a player redeems, starts or finishes per minute, on top of their budget. */
   purchasesPerMinute: number;
+  /** Checkouts started in a project per minute, all its players and scopes together: each one is a call to its store. */
+  checkoutsPerProjectPerMinute: number;
+  /** A store's notifications per minute to one project's webhook, whatever address they come from. */
+  webhooksPerMinute: number;
+  /** Notifications per minute from one address to webhook ids this instance has not found yet. */
+  unknownWebhooksPerMinute: number;
   /** Saves of a scope's functions per minute: each one calls the studio's endpoint (its signed ping). */
   functionChecksPerMinute: number;
   /**
@@ -460,6 +468,10 @@ export const DEFAULT_LIMITS: Limits = {
   nameLookupsPerMinute: 30,
   tradeWritesPerMinute: 20,
   purchasesPerMinute: 10,
+  // Ten checkouts a second is far above any game here; it bounds what stolen sessions can make us ask a store.
+  checkoutsPerProjectPerMinute: 600,
+  webhooksPerMinute: 1200,
+  unknownWebhooksPerMinute: 300,
   functionChecksPerMinute: 10,
   functionGrantsPerPlayerPerMinute: 120,
   concurrentGrantRequestsPerPlayer: 4,
@@ -649,6 +661,8 @@ export interface PaymentDeps {
   providers?: readonly PaymentProvider[];
   /** `PURR_BACKEND_PUBLIC_URL`, for webhook URLs and the return page. */
   publicUrl?: string | null;
+  /** The operator's switches (`PURR_BACKEND_PAYMENTS=closing` and its lists). Left out: everything tried may sell. */
+  sales?: PaymentSales;
 }
 
 export interface RequestInfo {
@@ -983,6 +997,14 @@ const FULFILL_LEASE_MS = 5 * 60_000;
 const FULFILL_WINDOW_MS = 3 * 24 * 60 * 60_000;
 /** How long after a store said a payment has begun on an old checkout (`PaymentProvider.abandon`) it is asked again. */
 const ABANDON_RETRY_MS = 24 * 60 * 60_000;
+/** How old an unpaid checkout is given up on: past the longest a store's page still takes a payment (Xsolla: 14 days). */
+const ABANDON_WINDOW_MS = 15 * 24 * 60 * 60_000;
+/** How long after its checkout an order the store says is still unpaid is asked about (`settleOrder`). */
+const SETTLE_WINDOW_MS = 24 * 60 * 60_000;
+/** Orders one pass of the sweep takes, how many of them one project's, and how many it asks stores about at once. */
+const SWEEP_ORDERS = 40;
+const SWEEP_ORDERS_PER_OWNER = 10;
+const SWEEP_AT_ONCE = 8;
 /** Tries of a payment settings save that lost the race to another (each runs the store's setup again). */
 const PAYMENT_SAVE_ATTEMPTS = 3;
 /** Player exports built at once on one instance (`exportPlayer`): each may hold about a hundred megabytes. */
@@ -1298,6 +1320,7 @@ const BUDGET_LABELS: Record<string, string> = {
   "friend-asks": "friend requests from this player to the same player",
   "trade-writes": "trade changes by this player",
   purchases: "purchases started by this player",
+  checkouts: "checkouts started in this project by all its players",
   deploy: "function deploys from GitHub for this project",
   "schedule-run-now": "schedule runs started by hand in this scope",
   "rule-test": "rule tests in this scope",
@@ -1504,6 +1527,7 @@ export function createApp(deps: AppDeps): App {
    * finished through us (Steam, test) captures only in `finish`, after the limit is checked again, so its place lapses.
    */
   const heldProviders = paymentProviders.filter((p) => p.flow === "checkout" && !p.finish).map((p) => p.id);
+  const paymentSales: PaymentSales = deps.payments?.sales ?? { closing: false, providers: null, closedProjects: [] };
   const paymentSettings = deps.payments?.settings ?? createMemoryPaymentSettingsStore();
 
   /** The request each store call belongs to: every write through the stores below is noted on it. */
@@ -1951,6 +1975,9 @@ export function createApp(deps: AppDeps): App {
       noted(ownerId, playerId, (fence) => inventoryBase.updateOrder(ownerId, playerId, id, change, { ...options, ...fence }), (result): Written[] =>
         result === null ? [] : [{ kind: "inventory", entityId: PLAYER_ENTITY }]
       ),
+    // Writes no row, so a late one leaves nothing to remove.
+    dropOrder: (ownerId, playerId, id, fence) =>
+      noted(ownerId, playerId, (noted) => inventoryBase.dropOrder(ownerId, playerId, id, { ...fence, ...noted }), () => []),
     // An offer is the sender's write: it names the receiver's id as a friend request does, and writes nothing of theirs.
     offerTrade: (ownerId, offer, options) =>
       noted(ownerId, offer.from, (fence) => inventoryBase.offerTrade(ownerId, offer, { ...options, ...fence }), tradeWrote),
@@ -3982,7 +4009,7 @@ export function createApp(deps: AppDeps): App {
     };
     const tradeCounts = await inventory.tradeCounts(project.ownerId, playerId);
     // Every payment order of theirs, newest first: what they bought, where, what it granted and what a refund left owed.
-    const orders = (await inventory.orders(project.ownerId, playerId, { at })).map(orderResponse);
+    const orders = (await inventory.ordersOf(project.ownerId, { at, playerId, limit: Number.MAX_SAFE_INTEGER })).map(studioOrder);
     // The names their entities hold in pools of unique names, and old names still kept for them after a rename.
     // Entities' names apart from the player's own: on a backend whose sign-in shares the stores' database both are in one
     // table, and the account's come from the sign-in either way.
@@ -5904,8 +5931,13 @@ export function createApp(deps: AppDeps): App {
 
   /** A body for a request that takes no fields: empty or `{}`. Anything else is refused, never ignored. */
   async function readNoFields(request: Request): Promise<void> {
+    await readOptionalFields(request, []);
+  }
+
+  /** A body that may be left out, or a JSON object of these fields alone. */
+  async function readOptionalFields(request: Request, allowed: string[]): Promise<Record<string, unknown>> {
     const raw = await readBody(request, limits.maxJsonBodyBytes);
-    if (raw.length === 0) return;
+    if (raw.length === 0) return {};
     let body: unknown;
     try {
       body = JSON.parse(raw.toString("utf8"));
@@ -5915,7 +5947,8 @@ export function createApp(deps: AppDeps): App {
     if (typeof body !== "object" || body === null || Array.isArray(body)) {
       throw new HttpError(400, "The body must be empty or a JSON object", { code: "invalid_body" });
     }
-    onlyFields(body as Record<string, unknown>, []);
+    onlyFields(body as Record<string, unknown>, allowed);
+    return body as Record<string, unknown>;
   }
 
   // --- friends ---------------------------------------------------------------
@@ -8192,6 +8225,13 @@ export function createApp(deps: AppDeps): App {
   const MAX_ORDER_QUANTITY = 100;
   /** A store's transaction id, as stored: bounded, printable. */
   const TRANSACTION_ID_RE = /^[\x21-\x7e]{1,256}$/;
+  /** A page of the project's purchases (`projectPurchases`), and where the next one goes on: the last order shown. */
+  const MAX_PURCHASES_PAGE = 100;
+  const DEFAULT_PURCHASES_PAGE = 50;
+  const ORDER_CURSOR_RE = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)~(ord_[A-Za-z0-9_-]{22})$/;
+  const ORDER_STATES: readonly OrderState[] = ["pending", "paid", "granted", "failed", "refunded"];
+  /** How often payments go wrong the same way in a day before the operators are told (`notePayments`). */
+  const PAYMENTS_NOTICE_AFTER = 5;
   /** A setting's longest value when its provider does not say. */
   const DEFAULT_SETTING_LENGTH = 512;
   const OWNER_RE = /^project:([A-Za-z0-9-]{1,64}):scope:([a-z0-9][a-z0-9._-]{0,63})$/;
@@ -8287,13 +8327,38 @@ export function createApp(deps: AppDeps): App {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
 
+  /** Whether the operator lets this store sell (`PaymentSales.providers`): named, or tried when none are. */
+  const maySell = (provider: PaymentProvider) => (paymentSales.providers ? paymentSales.providers.includes(provider.id) : provider.untried !== true);
+
+  /**
+   * Refuses a sale the operator closed. A new checkout is refused while payments are closing; a receipt is not, since
+   * its store took the money before we hear of it. A closed store or project starts and redeems nothing.
+   */
+  function requireSelling(project: ProjectContext, provider: PaymentProvider): void {
+    if (paymentSales.closing && provider.flow === "checkout") {
+      throw new HttpError(503, "New purchases are closed on this backend for now; nothing was charged. Purchases already started still finish", { code: "payments_closed" });
+    }
+    if (paymentSales.closedProjects.includes(project.projectId)) {
+      throw new HttpError(503, `Purchases are closed for this project by the operator of this backend; nothing was charged or granted. ${capitalized(supportLine(support))}`, {
+        code: "project_payments_closed",
+      });
+    }
+    if (!maySell(provider)) throw providerClosed(provider);
+  }
+
+  function providerClosed(provider: PaymentProvider): HttpError {
+    return new HttpError(409, `${provider.title} is not available on this backend yet; its settings can be saved, not switched on`, { code: "provider_closed", provider: provider.id });
+  }
+
   /**
    * A provider the project offers now, for this flow: enabled in this scope, and (a provider whose every payment is a
    * sandbox one) not in production. Anything else is the same answer: not available here.
    */
-  async function offeredProvider(project: ProjectContext, id: unknown, flow: "receipt" | "checkout") {
+  async function offeredProvider(project: ProjectContext, id: unknown, flow: "receipt" | "checkout", begun = false) {
     requirePayments();
     const provider = paymentProvider(id);
+    // An order already started still finishes, whatever the operator closed since.
+    if (!begun) requireSelling(project, provider);
     if (provider.flow !== flow) {
       const route = provider.flow === "receipt" ? "redeem" : "checkout";
       throw new HttpError(400, `${provider.title} takes purchases through ${route} (POST .../purchases/${route}), not this route`, {
@@ -8313,14 +8378,43 @@ export function createApp(deps: AppDeps): App {
     return { provider, ctx };
   }
 
+  /** What went wrong with payments today (UTC), per project, store and problem: how often, and once told, -1. */
+  let paymentProblems = { day: "", counts: new Map<string, number>() };
+
+  /**
+   * Tells the operators, once a day per project, store and problem on this instance (`OpsNotices`; the website posts one
+   * alert a day whatever instance says it). A mismatch at the first one; the rest once it keeps happening, since a store's
+   * hiccup is no news. Never awaited, never thrown; one the website did not take is told the next time it happens.
+   */
+  function notePayments(project: ProjectContext, provider: PaymentProvider, problem: PaymentsProblem): void {
+    const notices = deps.opsNotices;
+    if (!notices) return;
+    const day = now().toISOString().slice(0, 10);
+    if (paymentProblems.day !== day) paymentProblems = { day, counts: new Map() };
+    const { counts } = paymentProblems;
+    const key = `${project.projectId}\n${provider.id}\n${problem}`;
+    const count = counts.get(key) ?? 0;
+    if (count < 0) return;
+    if (count + 1 < (problem === "mismatch" ? 1 : PAYMENTS_NOTICE_AFTER)) {
+      counts.set(key, count + 1);
+      return;
+    }
+    counts.set(key, -1);
+    void notices.send({ kind: "payments", projectId: project.projectId, provider: provider.id, problem }).then((taken) => {
+      if (!taken) counts.set(key, count);
+    });
+  }
+
   /**
    * A call to a store, through its provider. Its own refusals (`PaymentError`) are answered with their status and
    * code; anything else it throws (the network, a bug) is the store's or ours, never the caller's: 502, and no text.
    */
-  async function callStore<T>(provider: PaymentProvider, work: () => Promise<T> | T): Promise<T> {
+  async function callStore<T>(provider: PaymentProvider, work: () => Promise<T> | T, project?: ProjectContext): Promise<T> {
     try {
       return await work();
     } catch (err) {
+      // The store's fault, never the caller's nor settings that are missing: counted for the operators.
+      if (project && !(err instanceof PaymentError && err.status !== 502)) notePayments(project, provider, "store_failing");
       if (err instanceof PaymentError) throw new HttpError(err.status, err.message, { code: err.code });
       console.error(`[backend] payment provider ${provider.id} failed:`, err instanceof Error ? err.name : "error");
       throw new HttpError(502, `${provider.title} could not be reached or answered something unexpected; nothing was charged here`, { code: "store_unavailable" });
@@ -8468,11 +8562,100 @@ export function createApp(deps: AppDeps): App {
     fulfillmentsRunning = true;
     try {
       const at = now().getTime();
-      const due = await inventoryBase.fulfillmentsDue(new Date(at).toISOString(), new Date(at + FULFILL_LEASE_MS).toISOString(), 20);
-      for (const owed of due) await retryFulfillment(owed, at);
-      return due.length;
+      // Closing old checkouts waits for nothing and can be slow (a store that is down), so it is a pass of its own beside
+      // what money hangs on: deliveries, and orders a store may have been paid for.
+      const closers = paymentProviders.filter((p) => p.abandon).map((p) => p.id);
+      const passes = await Promise.all([sweepOwed(at, { except: closers }), sweepOwed(at, { only: closers })]);
+      return passes[0] + passes[1];
     } finally {
       fulfillmentsRunning = false;
+    }
+  }
+
+  async function sweepOwed(at: number, which: { only?: string[]; except?: string[] }): Promise<number> {
+    const due = await inventoryBase.fulfillmentsDue(new Date(at).toISOString(), new Date(at + FULFILL_LEASE_MS).toISOString(), SWEEP_ORDERS, {
+      perOwner: SWEEP_ORDERS_PER_OWNER,
+      ...which,
+    });
+    // A few at once: one store that answers slowly must not use up the leases of the rest.
+    for (let i = 0; i < due.length; i += SWEEP_AT_ONCE) await Promise.all(due.slice(i, i + SWEEP_AT_ONCE).map((owed) => retryFulfillment(owed, at)));
+    return due.length;
+  }
+
+  /** What the sweep needs to ask a store about an order it let `finish` capture (`PaymentProvider.settle`): kept before it does. */
+  function owedSettle(ownerId: string, orderId: string): { receipt: string; dueAt: string } {
+    const sealed = sealText(requirePayments(), settleContext(ownerId, orderId), "settle");
+    return { receipt: sealed, dueAt: new Date(now().getTime() + FULFILL_LEASE_MS).toISOString() };
+  }
+
+  function settleContext(ownerId: string, orderId: string): string {
+    return `purr-payments\n${ownerId}\n${orderId}\nsettle`;
+  }
+
+  /**
+   * Runs work of ours for a player outside any request, as a server's: its writes carry a fence and are checked after,
+   * exactly as a request's are, so nothing lands on an account deleted meanwhile.
+   */
+  async function asBackend<T>(project: ProjectContext, playerId: string, work: () => Promise<T>): Promise<T> {
+    const request = new Request("http://backend.internal/sweep");
+    const trace: RequestTrace = {
+      request,
+      writeId: randomBytes(16).toString("hex"),
+      subjects: [{ project, playerId, actor: "server" }],
+      touched: [],
+      deleting: false,
+      wrote: false,
+      admitted: new Set(),
+      releases: [],
+      deletionSeen: new Map(),
+    };
+    try {
+      return await traces.run(trace, work);
+    } finally {
+      await writtenAfterDeletion(request, trace);
+    }
+  }
+
+  /**
+   * An order whose money the store may have taken without our hearing how it went (`finish` captured, then failed): the
+   * store is asked, and one it says is paid is granted, or kept as `paid`, whatever the project switched off since. Asked
+   * again later while the store does not say, and given up once it could not still be taken.
+   */
+  async function settleOrder(owed: OwedFulfillment, provider: PaymentProvider, project: ProjectContext, at: number): Promise<void> {
+    const { ownerId, playerId, id } = owed;
+    const clear = () => inventoryBase.setFulfillment(ownerId, playerId, id, null);
+    const settle = provider.settle;
+    const order = await inventoryBase.findOrder(ownerId, { id }, new Date(at).toISOString());
+    if (!settle || !order || (order.state !== "pending" && order.state !== "failed")) {
+      await clear();
+      return;
+    }
+    const setup = await paymentSetupOf(ownerId, provider);
+    let outcome: VerifiedPayment | "pending" | "failed" | "unheard" = "unheard";
+    if (setup) {
+      const { catalog } = await itemCatalogOf(ownerId);
+      const product = (catalog.products ?? []).find((p) => p.id === order.product);
+      const sold: PaymentProduct = product ? paymentProductOf(product, provider.id) : { id: order.product, title: order.product, store: {} };
+      const ctx = providerContext(project.scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets });
+      try {
+        outcome = await settle(ctx, { id, storeRef: order.storeRef, product: sold });
+      } catch {
+        console.error(`[backend] payment provider ${provider.id} could not say how an order went; asked again later`);
+        notePayments(project, provider, "store_failing");
+      }
+    }
+    if (typeof outcome === "object") {
+      const payment = outcome;
+      await asBackend(project, playerId, () => completePurchase({ project, playerId, entityId: PLAYER_ENTITY, actor: "server" }, order, provider, payment));
+      await clear();
+    } else if (outcome === "failed") {
+      await asBackend(project, playerId, () => inventory.updateOrder(ownerId, playerId, id, { state: "failed" }, { at: new Date(at).toISOString() }));
+      await clear();
+    } else if (Date.parse(owed.createdAt) < at - (outcome === "pending" ? SETTLE_WINDOW_MS : FULFILL_WINDOW_MS)) {
+      if (outcome === "unheard") console.error(`[backend] payment provider ${provider.id} never said how an order of ${ownerId} went; given up`);
+      await clear();
+    } else {
+      await inventoryBase.setFulfillment(ownerId, playerId, id, { receipt: owed.receipt, dueAt: new Date(at + FULFILL_RETRY_MS).toISOString() });
     }
   }
 
@@ -8494,35 +8677,55 @@ export function createApp(deps: AppDeps): App {
    * there any more ends the order and frees its place in a product's limit. A payment begun, or a store that cannot be
    * asked, leaves the order as it is, to be asked again.
    */
-  async function closeAbandoned(owed: OwedFulfillment, provider: PaymentProvider, scope: string, at: number): Promise<void> {
+  async function closeAbandoned(owed: OwedFulfillment, provider: PaymentProvider, project: ProjectContext, at: number): Promise<void> {
     const { ownerId, playerId, id } = owed;
     const when = new Date(at).toISOString();
     const again = (inMs: number) => inventoryBase.setFulfillment(ownerId, playerId, id, { receipt: owed.receipt, dueAt: new Date(at + inMs).toISOString() });
+    const age = at - Date.parse(owed.createdAt);
     try {
       const order = await inventoryBase.findOrder(ownerId, { id }, when);
       // Read at `when`, a pending order this old says failed; anything else was heard of already.
       if (order && (order.state === "pending" || order.state === "failed")) {
-        const setup = await paymentSetupOf(ownerId, provider);
-        if (!setup || !provider.abandon) throw new Error("no settings");
-        const ref = openText(paymentsKey as Buffer, abandonContext(ownerId, id), owed.receipt);
-        const answer = await provider.abandon(providerContext(scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets }), ref);
-        if (answer !== "ended") {
-          await again(ABANDON_RETRY_MS);
-          return;
+        // Without settings nobody can ask the store, nor hear from it; and past the window its page takes no payment. A
+        // payment heard even then is still granted or kept as paid.
+        const setup = age > ABANDON_WINDOW_MS ? null : await paymentSetupOf(ownerId, provider);
+        if (setup && provider.abandon) {
+          const ref = openText(paymentsKey as Buffer, abandonContext(ownerId, id), owed.receipt);
+          const answer = await provider.abandon(providerContext(project.scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets }), ref);
+          if (answer !== "ended") {
+            await again(ABANDON_RETRY_MS);
+            return;
+          }
         }
         await inventoryBase.updateOrder(ownerId, playerId, id, { state: "failed" }, { at: when });
       }
       await inventoryBase.setFulfillment(ownerId, playerId, id, null);
     } catch (err) {
       console.error(`[backend] payment provider ${provider.id} could not close an old checkout; asked again later:`, err instanceof Error ? err.name : "error");
-      await again(FULFILL_RETRY_MS).catch(() => false);
+      notePayments(project, provider, "store_failing");
+      // Twice as long after each failure: half an hour, then up to a day.
+      await again(Math.min(ABANDON_RETRY_MS, Math.max(FULFILL_RETRY_MS, age - ORDER_PENDING_MS))).catch(() => false);
     }
   }
 
   async function retryFulfillment(owed: OwedFulfillment, at: number): Promise<void> {
     const provider = paymentProviders.find((p) => p.id === owed.provider);
     const scoped = OWNER_RE.exec(owed.ownerId);
-    if (provider?.abandon && scoped) return closeAbandoned(owed, provider, scoped[2], at);
+    const project: ProjectContext | null = scoped ? { projectId: scoped[1], scope: scoped[2], ownerId: owed.ownerId } : null;
+    if (provider?.abandon && project) return closeAbandoned(owed, provider, project, at);
+    if (provider?.settle && project) {
+      try {
+        return await settleOrder(owed, provider, project, at);
+      } catch (err) {
+        // Due again once the lease runs out, unless the refusal is for good (the transaction was refunded or is another
+        // order's). Never the store's or the player's anything in the log.
+        const code = err instanceof HttpError ? String(err.extra.code) : null;
+        const forGood = err instanceof HttpError && err.status < 500 && !RETRYABLE_WEBHOOK_CODES.has(String(code));
+        console.error(`[backend] an order ${provider.id} may have been paid for could not be settled${forGood ? "" : "; tried again"}:`, code ?? (err instanceof Error ? err.name : "error"));
+        if (forGood) await inventoryBase.setFulfillment(owed.ownerId, owed.playerId, owed.id, null).catch(() => false);
+        return;
+      }
+    }
     const fulfill = provider?.fulfill;
     const owner = OWNER_RE.exec(owed.ownerId);
     const clear = () => inventoryBase.setFulfillment(owed.ownerId, owed.playerId, owed.id, null);
@@ -8565,7 +8768,7 @@ export function createApp(deps: AppDeps): App {
     const redeem = provider.redeem;
     const storeProductId = provider.storeProductId;
     if (!redeem || !storeProductId) throw new Error(`receipt provider ${provider.id} without redeem`);
-    const payment = checkedPayment(provider, await callStore(provider, () => redeem(ctx, body.receipt)));
+    const payment = checkedPayment(provider, await callStore(provider, () => redeem(ctx, body.receipt), subject.project));
     // A receipt store's paid receipt names what was bought; one that does not answered something unexpected.
     if (typeof payment.storeProductId !== "string" || !payment.storeProductId) {
       console.error(`[backend] payment provider ${provider.id} reported a payment without its product`);
@@ -8628,9 +8831,15 @@ export function createApp(deps: AppDeps): App {
     subject: Subject & { actor: "player" | "server" },
     order: PaymentOrder,
     provider: PaymentProvider,
-    reported: VerifiedPayment
+    reported: VerifiedPayment,
+    acceptAmount = false
   ): Promise<{ order: PaymentOrder; refused?: HttpError }> {
-    const payment = checkedPayment(provider, reported);
+    // Kept with the order, in no copy of it a player reads: what its checkout asked for, and why it waits when paid.
+    const [kept] = await inventory.ordersOf(subject.project.ownerId, { at: now().toISOString(), id: order.id, limit: 1 });
+    const asked = kept?.asked ? (JSON.parse(kept.asked) as CheckoutAsked) : null;
+    const checked = checkedPayment(provider, reported);
+    // The mode the checkout was opened in, whatever the settings say by now.
+    const payment = asked?.sandbox ? { ...checked, sandbox: true } : checked;
     if (payment.orderId !== undefined && payment.orderId !== order.id) {
       console.error(`[backend] payment provider ${provider.id} confirmed another order than the one asked about`);
       throw new HttpError(502, `${provider.title} answered something unexpected; nothing was granted`, { code: "store_unavailable" });
@@ -8641,7 +8850,16 @@ export function createApp(deps: AppDeps): App {
       refuseSandbox(subject.project, payment);
     }
     const owner = subject.project.ownerId;
+    // Paid already with another transaction: a second payment, judged on its own.
+    if (order.state === "paid" && order.transactionId !== payment.transactionId) return paidAgain(subject, order, provider, payment);
     let refused: HttpError | null = null;
+    // Paid for something else than was asked: kept, and granted only when the game's server accepts it. One recorded
+    // already is judged by why it was, since what the store said then is not kept.
+    if (!acceptAmount && (order.state === "paid" ? kept?.problem === PAYMENT_MISMATCH : !paidAsAsked(asked, payment.charged))) {
+      refused = new HttpError(409, "What was paid is not what this purchase asked for; it is paid and kept, not granted: the game's server can grant it anyway (acceptAmount) or refund it", {
+        code: PAYMENT_MISMATCH,
+      });
+    }
     for (let attempt = 0; attempt < STAT_WRITE_ATTEMPTS && !refused; attempt++) {
       const { catalog, stored } = await itemCatalogOf(owner);
       const product = (catalog.products ?? []).find((p) => p.id === order.product);
@@ -8671,6 +8889,7 @@ export function createApp(deps: AppDeps): App {
       }
       // Confirmed twice (a store's retry, `finish` after the notification): granted once, answered as it is.
       if (result.reason === "order_closed" && result.order.state === "granted" && result.order.transactionId === payment.transactionId) return { order: result.order };
+      if (result.reason === "order_closed" && result.order.transactionId !== null && result.order.transactionId !== payment.transactionId) return paidAgain(subject, order, provider, payment);
       // The transaction never grants on this order (another order's, a deleted account's, or refunded before its payment
       // was heard): the checkout ends here, rather than waiting as pending.
       if (result.reason === "transaction_used" && result.order?.id !== order.id && order.state === "pending") {
@@ -8696,18 +8915,58 @@ export function createApp(deps: AppDeps): App {
       transactionId: payment.transactionId,
       sandbox: payment.sandbox,
       paid: payment.paid ?? null,
+      problem: String(refused.extra.code),
     }, { at: now().toISOString() });
+    if (!recorded.ok && recorded.reason === "order_closed" && recorded.order.transactionId !== null) {
+      // Heard again after it was granted (accepted by the server): as it is. Another transaction: a second payment.
+      return recorded.order.transactionId === payment.transactionId ? { order: recorded.order } : paidAgain(subject, order, provider, payment);
+    }
     if (!recorded.ok) throw orderRefused(recorded);
+    // Told once, when it is first kept: the studio, whose player paid and has nothing, and us when what was paid is wrong.
+    if (refused.extra.code === PAYMENT_MISMATCH) notePayments(subject.project, provider, "mismatch");
+    await raisePaymentEvent(subject, "payment.stuck", recorded.order, { reason: String(refused.extra.code) });
     return { order: recorded.order, refused };
   }
 
-  /** A paid order's grant tried again, with its own recorded payment; any other order as it is. */
-  async function retryGrant(subject: Subject & { actor: "player" | "server" }, order: PaymentOrder): Promise<{ order: PaymentOrder; refused?: HttpError }> {
+  /**
+   * A second payment the store took on one checkout (another transaction on an order already paid): it becomes an order
+   * of its own, granted or kept as `paid` like any other, so the studio sees both and can refund one. Its id follows from
+   * the transaction, so the store's retry finds the same order and never makes a third.
+   */
+  async function paidAgain(
+    subject: Subject & { actor: "player" | "server" },
+    first: PaymentOrder,
+    provider: PaymentProvider,
+    payment: VerifiedPayment
+  ): Promise<{ order: PaymentOrder; refused?: HttpError }> {
+    const owner = subject.project.ownerId;
+    const at = now().toISOString();
+    const known = await inventory.findOrder(owner, { provider: provider.id, transactionId: payment.transactionId }, at);
+    if (known) return known.playerId === subject.playerId ? retryGrant(subject, publicOrder(known)) : { order: first };
+    const digest = createHmac("sha256", privacyKey).update(`payment-again\n${owner}\n${provider.id}\n${payment.transactionId}`).digest();
+    const id = `ord_${digest.subarray(0, 16).toString("base64url")}`;
+    const [{ asked = null } = {}] = await inventory.ordersOf(owner, { at, id: first.id, limit: 1 });
+    const created = await inventory.createOrder(
+      owner,
+      subject.playerId,
+      { ...first, id, state: "pending", transactionId: null, sandbox: payment.sandbox, paid: null, granted: [], owed: [], createdAt: at, updatedAt: at },
+      { at, maxPending: Number.MAX_SAFE_INTEGER, ...(asked !== null ? { asked } : {}) }
+    );
+    if (!created.ok) throw new Error("a second payment's order was not kept");
+    console.warn(`[backend] ${provider.id} took a second payment on one checkout of ${owner}: kept as an order of its own`);
+    return completePurchase(subject, created.order, provider, { ...payment, orderId: id });
+  }
+
+  /**
+   * A paid order's grant tried again, with its own recorded payment; any other order as it is. `acceptAmount`: the
+   * game's server takes what was paid although it is not what was asked for.
+   */
+  async function retryGrant(subject: Subject & { actor: "player" | "server" }, order: PaymentOrder, acceptAmount = false): Promise<{ order: PaymentOrder; refused?: HttpError }> {
     if (order.state !== "paid" || order.transactionId === null) return { order };
     const provider = paymentProviders.find((p) => p.id === order.provider);
     if (!provider) return { order };
     const payment: VerifiedPayment = { transactionId: order.transactionId, orderId: order.id, sandbox: order.sandbox, quantity: order.quantity, ...(order.paid ? { paid: order.paid } : {}) };
-    return completePurchase(subject, order, provider, payment);
+    return completePurchase(subject, order, provider, payment, acceptAmount);
   }
 
   /** An order's answer: the order, and when its grant was refused (it is `paid`), why, so the game can say so. */
@@ -8717,9 +8976,13 @@ export function createApp(deps: AppDeps): App {
     return json({ order: orderResponse(order), ...why });
   }
 
-  /** A refund: the order becomes `refunded`, what it granted is taken back as far as it is held, the rest is `owed`. Once. */
-  /** payment.paid / payment.refunded about the order's player: caused by the backend (a store's word), whoever asked. */
-  async function raisePaymentEvent(subject: Subject, type: "payment.paid" | "payment.refunded", order: PaymentOrder): Promise<void> {
+  /** A payment's event about the order's player: caused by the backend (a store's word), whoever asked. */
+  async function raisePaymentEvent(
+    subject: Subject,
+    type: "payment.paid" | "payment.stuck" | "payment.refunded",
+    order: PaymentOrder,
+    more: { reason?: string } = {}
+  ): Promise<void> {
     if (!(await wantsEvent(subject.project.ownerId, type))) return;
     const data = {
       provider: order.provider,
@@ -8730,10 +8993,12 @@ export function createApp(deps: AppDeps): App {
       amount: order.paid?.amount ?? null,
       currency: order.paid?.currency ?? null,
       sandbox: order.sandbox,
+      ...more,
     };
     await raiseEvents(subject.project, subject.playerId, "backend", [{ type, data }]);
   }
 
+  /** A refund: the order becomes `refunded`, what it granted is taken back as far as it is held, the rest is `owed`. Once. */
   async function refundPurchase(subject: Subject & { actor: "player" | "server" }, id: string): Promise<PaymentOrder> {
     const owner = subject.project.ownerId;
     for (let attempt = 0; attempt < STAT_WRITE_ATTEMPTS; attempt++) {
@@ -8800,12 +9065,13 @@ export function createApp(deps: AppDeps): App {
     }
     if (action === "grant") {
       if (subject.actor !== "server") throw serverOnly("order: its grant is tried again by reading it or finishing it");
-      await readNoFields(request);
+      const { acceptAmount = false } = await readOptionalFields(request, ["acceptAmount"]);
+      if (typeof acceptAmount !== "boolean") throw new HttpError(400, "acceptAmount must be true or false", { code: "invalid_body" });
       if (!order) throw notFound();
       if (order.state !== "paid" && order.state !== "granted") {
         throw new HttpError(409, `The order is ${order.state}; nothing was changed`, { code: "order_closed", state: order.state });
       }
-      return orderAnswer(await retryGrant(subject, order));
+      return orderAnswer(await retryGrant(subject, order, acceptAmount));
     }
     if (action !== "finish") throw new HttpError(404, "Not found");
     const body = await readJsonObject(request, limits.maxJsonBodyBytes);
@@ -8818,7 +9084,7 @@ export function createApp(deps: AppDeps): App {
     const late = order.state === "failed" && order.storeRef !== null &&
       (await inventory.orders(owner, subject.playerId, { at: order.createdAt, id }))[0]?.state === "pending";
     if (order.state !== "pending" && !late) throw new HttpError(409, `The order is ${order.state}; nothing was changed`, { code: "order_closed", state: order.state });
-    const { provider, ctx } = await offeredProvider(subject.project, order.provider, "checkout");
+    const { provider, ctx } = await offeredProvider(subject.project, order.provider, "checkout", true);
     const finish = provider.finish;
     if (!finish) throw new HttpError(400, `${provider.title} tells us itself when an order is paid: there is nothing to finish`, { code: "not_finishable" });
     const { catalog } = await itemCatalogOf(owner);
@@ -8838,7 +9104,17 @@ export function createApp(deps: AppDeps): App {
         });
       }
     }
-    const outcome = await callStore(provider, () => finish(ctx, { id: order.id, storeRef: order.storeRef, product: paymentProductOf(product, provider.id) }, body));
+    // Kept before the store may take the money, cleared once we know how it went: whatever stops us in between, the sweep
+    // asks the store (`settleOrder`).
+    if (provider.settle) await inventory.setFulfillment(owner, subject.playerId, order.id, owedSettle(owner, order.id));
+    const settled = async () => {
+      // Should this fail, the sweep finds the order settled and clears it.
+      if (provider.settle) await inventory.setFulfillment(owner, subject.playerId, order.id, null).catch(() => false);
+    };
+    // A refusal here clears nothing: an earlier finish of the same order may be the one that captured.
+    const asked = { id: order.id, storeRef: order.storeRef, product: paymentProductOf(product, provider.id) };
+    const outcome = await callStore(provider, () => finish.call(provider, ctx, asked, body), subject.project);
+    if (outcome === "failed") await settled();
     // Too late to wait for: anything but paid leaves it as it reads.
     if (late && (outcome === "pending" || outcome === "failed")) return json({ order: orderResponse(order) });
     if (outcome === "pending") throw new HttpError(402, "The store has not confirmed the payment yet: finish again in a moment", { code: "payment_pending" });
@@ -8846,7 +9122,56 @@ export function createApp(deps: AppDeps): App {
       const failed = await inventory.updateOrder(owner, subject.playerId, order.id, { state: "failed" }, { at: now().toISOString() });
       return json({ order: orderResponse(failed ?? order) });
     }
-    return orderAnswer(await completePurchase(subject, order, provider, outcome));
+    const completed = await completePurchase(subject, order, provider, outcome);
+    await settled();
+    return orderAnswer(completed);
+  }
+
+  /** A stored order as the studio reads it: with why a paid one waits and what its checkout asked for. */
+  function studioOrder({ playerId: _playerId, asked, ...order }: OrderRecord) {
+    return { ...orderResponse(order), asked: asked === null ? null : (JSON.parse(asked) as CheckoutAsked) };
+  }
+
+  /**
+   * The project's purchases across its players, newest first: `GET /api/server/purchases` for the game's server, and
+   * `GET /api/support/purchases` for the dashboard, which is never told whose an order is. Read only: a grant tried again
+   * or a refund is the server's, on the player's own route.
+   */
+  async function projectPurchases(request: Request, project: ProjectContext, actor: "server" | "support"): Promise<Response> {
+    if (request.method !== "GET") throw methodNotAllowed("GET");
+    requirePayments();
+    const query = queryOf(request, ["state", "provider", "transactionId", "id", "before", "limit"]);
+    const limit = integerParameter(query, "limit", { min: 1, max: MAX_PURCHASES_PAGE, fallback: DEFAULT_PURCHASES_PAGE, code: "invalid_limit" });
+    const given = (name: string) => query.get(name) ?? undefined;
+    const invalid = (field: string, code: string, message: string) => new HttpError(400, message, { code, field });
+    const state = ORDER_STATES.find((s) => s === given("state"));
+    if (given("state") !== undefined && !state) throw invalid("state", "invalid_state", `state must be one of ${ORDER_STATES.join(", ")}`);
+    const id = given("id");
+    if (id !== undefined && !ORDER_ID_RE.test(id)) throw invalid("id", "invalid_order_id", "id must be a purchase's id: ord_ and 22 characters");
+    const transactionId = given("transactionId");
+    if (transactionId !== undefined && !TRANSACTION_ID_RE.test(transactionId)) {
+      throw invalid("transactionId", "invalid_transaction_id", "transactionId must be the store's own id of the payment: 1 to 256 printable characters, no spaces");
+    }
+    const provider = given("provider") === undefined ? undefined : paymentProvider(given("provider")).id;
+    const before = given("before") === undefined ? undefined : ORDER_CURSOR_RE.exec(given("before") as string);
+    if (before === null) throw invalid("before", "invalid_before", "before must be the next value of the page before");
+    const filter: OrderFilter = {
+      at: now().toISOString(),
+      limit: limit + 1,
+      ...(id !== undefined ? { id } : {}),
+      ...(state ? { state } : {}),
+      ...(transactionId !== undefined ? { transactionId } : {}),
+      ...(before ? { before: { createdAt: before[1], id: before[2] } } : {}),
+    };
+    // A transaction is found by its store and id: every store is asked about when none is named.
+    const stores = provider !== undefined ? [provider] : transactionId !== undefined ? paymentProviders.map((p) => p.id) : [undefined];
+    const found = (await Promise.all(stores.map((of) => inventory.ordersOf(project.ownerId, { ...filter, ...(of !== undefined ? { provider: of } : {}) })))).flat();
+    const shown = found.slice(0, limit);
+    const last = shown.at(-1);
+    return json({
+      orders: shown.map((order) => ({ ...studioOrder(order), ...(actor === "server" ? { playerId: order.playerId } : {}) })),
+      next: found.length > limit && last ? `${last.createdAt}~${last.id}` : null,
+    });
   }
 
   /** Starts a checkout: a pending order, then the store's checkout; what the client does next comes back with it. */
@@ -8858,6 +9183,8 @@ export function createApp(deps: AppDeps): App {
     const owner = subject.project.ownerId;
     const { catalog } = await itemCatalogOf(owner);
     const product = productOf(catalog, productId, provider);
+    // Each one is a call to the project's own store account, whoever makes it.
+    await spend(`checkouts:${subject.project.projectId}`, limits.checkoutsPerProjectPerMinute);
     const at = now().toISOString();
     const order: PaymentOrder = {
       id: newOrderId(),
@@ -8900,14 +9227,18 @@ export function createApp(deps: AppDeps): App {
         playerId: subject.playerId,
         input,
         ...(buyerAddress !== undefined ? { buyerAddress } : {}),
-      }));
+      }), subject.project);
     } catch (err) {
-      await inventory.updateOrder(owner, subject.playerId, order.id, { state: "failed" }, { at: now().toISOString() });
+      // Refused for what the player sent: nothing was opened, so nothing is kept. A store that failed leaves its trace.
+      if (err instanceof HttpError && err.status < 500) await inventory.dropOrder(owner, subject.playerId, order.id, {});
+      else await inventory.updateOrder(owner, subject.playerId, order.id, { state: "failed" }, { at: now().toISOString() });
       throw err;
     }
     let current = created.order;
-    if (started.storeRef !== undefined) {
-      current = (await inventory.updateOrder(owner, subject.playerId, order.id, { storeRef: started.storeRef }, { at: now().toISOString() })) ?? current;
+    if (started.storeRef !== undefined || started.asked) {
+      // Kept before the player is given the page, so no payment is ever read without what was asked for.
+      const change = { ...(started.storeRef !== undefined ? { storeRef: started.storeRef } : {}), ...(started.asked ? { asked: JSON.stringify(started.asked) } : {}) };
+      current = (await inventory.updateOrder(owner, subject.playerId, order.id, change, { at: now().toISOString() })) ?? current;
     }
     // Kept before the player is given the page: without it, a page left unpaid would hold its place for good.
     if (provider.abandon && started.abandonRef !== undefined) {
@@ -8934,6 +9265,7 @@ export function createApp(deps: AppDeps): App {
     for (const provider of paymentProviders) {
       if (!stored.get(provider.id)?.enabled || !provider.platforms.includes(platform as ClientPlatform)) continue;
       if (provider.sandboxOnly && project.scope === DEFAULT_SCOPE) continue;
+      if (paymentSales.closing || paymentSales.closedProjects.includes(project.projectId) || !maySell(provider)) continue;
       const products = (catalog.products ?? []).flatMap((p): Record<string, unknown>[] => {
         const entry = p.stores[provider.id];
         if (entry === undefined) return [];
@@ -8958,10 +9290,26 @@ export function createApp(deps: AppDeps): App {
         flow: p.flow,
         platforms: p.platforms,
         sandboxOnly: p.sandboxOnly === true,
+        available: maySell(p),
         settings: p.settings,
         productSchema: p.productSchema,
       })),
     });
+  }
+
+  /** Webhook ids this instance found before: theirs is the project's own budget, not the sending address's. */
+  const knownWebhooks = new Set<string>();
+  const MAX_KNOWN_WEBHOOKS = 10_000;
+
+  /**
+   * A store's notification counts against its own project's webhook, never the address it came from: a store sends every
+   * project's from the same few addresses, so one project's flood would stop all of them. Past the budget the answer is
+   * a 503: a store sends that again, and not a 429 (Xsolla).
+   */
+  async function spendWebhook(subject: string, limit: number): Promise<void> {
+    const decision = await limiter.check(subject, limit, MINUTE);
+    if (!decision.limited) return;
+    throw new HttpError(503, "Too many notifications at once; send it again", { code: "webhook_retry" }, { "retry-after": String(Math.max(1, decision.retryAfterSeconds)) });
   }
 
   /**
@@ -8971,13 +9319,20 @@ export function createApp(deps: AppDeps): App {
    * A notification that does not check out acts on nothing. A failure of ours or the store's answers 5xx, so the store
    * sends it again; an event about something already done (a retry) changes nothing and is answered as received.
    */
-  async function paymentWebhook(request: Request, webhookId: string): Promise<Response> {
+  async function paymentWebhook(request: Request, webhookId: string, address: string): Promise<Response> {
     if (request.method !== "POST") throw methodNotAllowed("POST");
-    const body = await readBody(request, MAX_WEBHOOK_BYTES);
     requirePayments();
     const unknown = () => new HttpError(404, "Not found", { code: "not_found" });
+    const known = knownWebhooks.has(webhookId);
+    await spendWebhook(known ? `webhook:${webhookId}` : `webhook-lookup:${networkKey(address)}`, known ? limits.webhooksPerMinute : limits.unknownWebhooksPerMinute);
     if (!WEBHOOK_ID_RE.test(webhookId)) throw unknown();
     const found = await paymentSettings.findWebhook(webhookId);
+    if (found && !known) {
+      if (knownWebhooks.size >= MAX_KNOWN_WEBHOOKS) knownWebhooks.clear();
+      knownWebhooks.add(webhookId);
+      await spendWebhook(`webhook:${webhookId}`, limits.webhooksPerMinute);
+    }
+    const body = await readBody(request, MAX_WEBHOOK_BYTES);
     const provider = found ? paymentProviders.find((p) => p.id === found.provider) : undefined;
     const owner = found ? OWNER_RE.exec(found.ownerId) : null;
     const handle = provider?.webhook;
@@ -8987,21 +9342,35 @@ export function createApp(deps: AppDeps): App {
     const setup = await paymentSetupOf(found.ownerId, provider);
     if (!setup) throw unknown();
     const ctx = providerContext(project.scope, provider, setup.record.webhookId, { ...setup.plain, ...setup.secrets });
-    const result = await callStore(provider, () => handle(ctx, body, request.headers));
+    const result = await callStore(provider, () => handle(ctx, body, request.headers), project);
     if (!result.ok) {
+      notePayments(project, provider, "notifications_refused");
       // Not from the store (or not for this project): acted on nothing. The reason is the provider's, not a secret.
       if (result.reply) return storeReply(result.reply);
       throw new HttpError(result.status >= 400 && result.status < 600 ? result.status : 400, "The notification did not check out; nothing was done", { code: "webhook_invalid" });
     }
+    try {
+      await actOnNotification(project, provider, result.events);
+    } catch (err) {
+      // One the store is asked to send again for now (a catalog changing under it) is no failure of ours.
+      if (!(err instanceof HttpError) || (err.status >= 500 && err.extra.code !== "webhook_retry")) notePayments(project, provider, "notifications_failing");
+      throw err;
+    }
+    return result.reply ? storeReply(result.reply) : json({ received: true });
+  }
+
+  /** What a notification that checked out says happened, done to its orders. */
+  async function actOnNotification(project: ProjectContext, provider: PaymentProvider, events: readonly WebhookEvent[]): Promise<void> {
+    const { ownerId } = project;
     const at = () => now().toISOString();
-    for (const event of result.events) {
+    for (const event of events) {
       const key: { id: string } | { provider: string; transactionId: string } =
         event.type === "refunded" ? { provider: provider.id, transactionId: event.transactionId } : { id: event.orderId };
       if ("id" in key ? !ORDER_ID_RE.test(key.id) : !TRANSACTION_ID_RE.test(key.transactionId)) continue;
       // A store may send the refund before the payment (Stripe does not promise an order). With no order paid with the
       // transaction yet, the refund is kept as the transaction's mark, so its payment heard later never grants.
       const order =
-        "id" in key ? await inventory.findOrder(found.ownerId, key, at()) : await inventory.noteRefund(found.ownerId, key.provider, key.transactionId, at());
+        "id" in key ? await inventory.findOrder(ownerId, key, at()) : await inventory.noteRefund(ownerId, key.provider, key.transactionId, at());
       // Not ours (another provider's order, or none): nothing to act on.
       if (!order || order.provider !== provider.id) continue;
       actsFor(project, order.playerId, "server");
@@ -9010,11 +9379,11 @@ export function createApp(deps: AppDeps): App {
         if (event.type === "paid") {
           // Recorded as paid when the inventory refuses the grant: the store has been heard, and stops sending it.
           const outcome = await completePurchase(subject, order, provider, event.payment);
-          if (outcome.refused) console.warn(`[backend] a paid ${provider.id} order of ${found.ownerId} is kept as paid: ${String(outcome.refused.extra.code)}`);
+          if (outcome.refused) console.warn(`[backend] a paid ${provider.id} order of ${ownerId} is kept as paid: ${String(outcome.refused.extra.code)}`);
         } else if (event.type === "refunded") await refundPurchase(subject, order.id);
         // Read failed only by its age, it is still pending as stored, and may hold its place in a product's limit until
         // this word (`heldProviders`): `updateOrder` changes it only while pending as stored.
-        else if (order.state === "pending" || order.state === "failed") await inventory.updateOrder(found.ownerId, order.playerId, order.id, { state: "failed" }, { at: at() });
+        else if (order.state === "pending" || order.state === "failed") await inventory.updateOrder(ownerId, order.playerId, order.id, { state: "failed" }, { at: at() });
       } catch (err) {
         // A store sending it again would not change the answer of a refusal (4xx): received, nothing done. A failure of
         // ours or the store's (5xx) is answered as one, so the store sends it again; so is a refusal that holds only for
@@ -9023,10 +9392,9 @@ export function createApp(deps: AppDeps): App {
         if (RETRYABLE_WEBHOOK_CODES.has(String(err.extra.code))) {
           throw new HttpError(503, "The notification could not be acted on for now; send it again", { code: "webhook_retry" }, { "retry-after": "5" });
         }
-        console.warn(`[backend] a ${provider.id} ${event.type} notification for an order of ${found.ownerId} was refused: ${String(err.extra.code)}`);
+        console.warn(`[backend] a ${provider.id} ${event.type} notification for an order of ${ownerId} was refused: ${String(err.extra.code)}`);
       }
     }
-    return result.reply ? storeReply(result.reply) : json({ received: true });
   }
 
   /** The answer a store expects to its notification: a status with no body (Xsolla's 204) is sent without one. */
@@ -9039,15 +9407,15 @@ export function createApp(deps: AppDeps): App {
 
   /**
    * `GET /payments/done`: where a web checkout sends the player back to, from a store's page, with no credential. Static:
-   * nothing of the request is shown, and it names nothing (no payment, product or service), since anyone can open it
-   *.
+   * nothing of the request is shown, and it names nothing (no payment, product or service), since anyone can open it. Nor
+   * does it say how it went: a player who cancelled comes here too.
    */
   function paymentDone(request: Request): Response {
     if (request.method !== "GET") throw methodNotAllowed("GET");
     const page =
       '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
-      "<title>Done</title></head><body style=\"font-family: system-ui, sans-serif; text-align: center; padding: 4rem 1rem\">" +
-      "<h1>All done</h1><p>You can close this page and return to the game.</p></body></html>";
+      "<title>Return to the game</title></head><body style=\"font-family: system-ui, sans-serif; text-align: center; padding: 4rem 1rem\">" +
+      "<h1>Back to the game</h1><p>You can close this page and return to the game.</p></body></html>";
     return new Response(page, {
       headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'" },
     });
@@ -9061,6 +9429,8 @@ export function createApp(deps: AppDeps): App {
       flow: provider.flow,
       platforms: provider.platforms,
       sandboxOnly: provider.sandboxOnly === true,
+      // False: the operator does not let this store sell (`provider_closed` when switched on).
+      available: maySell(provider),
       configured: setup !== null,
       enabled: setup?.record.enabled ?? false,
       settings: setup?.plain ?? {},
@@ -9139,8 +9509,16 @@ export function createApp(deps: AppDeps): App {
       return json(providerAdminView(provider, await paymentSetupOf(owner, provider)));
     }
     if (request.method === "DELETE") {
-      queryOf(request, []);
+      const force = queryOf(request, ["force"]).get("force");
+      if (force !== null && force !== "true") throw new HttpError(400, 'force must be "true" or left out', { code: "invalid_parameter", parameter: "force" });
       await readNoFields(request);
+      // Without the settings the store's word on a purchase begun is not heard: the player would pay and get nothing.
+      if (force === null && (await inventory.ordersOf(owner, { at: now().toISOString(), provider: provider.id, state: "pending", limit: 1 })).length > 0) {
+        throw new HttpError(409, `A purchase through ${provider.title} is still open, and its payment could not be granted without these settings; nothing was removed. Switch it off, wait a day and remove it then, or remove it now with ?force=true`, {
+          code: "purchases_open",
+          provider: provider.id,
+        });
+      }
       const deleted = await paymentSettings.delete(owner, provider.id);
       if (deleted) await recordChange(request, project, owner, { area: "payments", action: "deleted", key: provider.id });
       return json({ deleted, provider: providerAdminView(provider, null) });
@@ -9163,6 +9541,7 @@ export function createApp(deps: AppDeps): App {
         else side[name] = value;
       }
       const enabled = (body.enabled as boolean | undefined) ?? current?.record.enabled ?? false;
+      if (enabled && !maySell(provider) && !current?.record.enabled) throw providerClosed(provider);
       if (enabled) {
         const missing = provider.settings.filter((f) => f.required && (f.secret ? secrets : plain)[f.name] === undefined).map((f) => f.name);
         if (missing.length > 0) {
@@ -13222,6 +13601,9 @@ export function createApp(deps: AppDeps): App {
     }
 
     const address = info.address.replace(/^::ffff:(?=\d+\.)/i, "");
+    // A store's notifications have budgets of their own (`spendWebhook`), never the sending address's.
+    const isWebhook = parts[0] === "api" && parts[1] === "webhooks" && parts[2] === "payments" && parts.length === 4;
+    if (isWebhook && !hostingEgress.has(address)) return paymentWebhook(request, parts[3], info.address);
     if (hostingEgress.has(address)) await admitFromHosting(request, parts, address);
     else await spend(`network:${networkKey(info.address)}`, limits.networkPerMinute);
 
@@ -13230,9 +13612,8 @@ export function createApp(deps: AppDeps): App {
     if (path === "api/internal/publishers/teardown") return publisherTeardown(request);
     if (path === "api/internal/functions/call") return websiteFunctionCall(request);
 
-    // Payments: where a web checkout returns to (static), and a store's notifications (no key: the store's signature).
+    // Payments: where a web checkout returns to (static).
     if (path === "payments/done") return paymentDone(request);
-    if (parts[0] === "api" && parts[1] === "webhooks" && parts[2] === "payments" && parts.length === 4) return paymentWebhook(request, parts[3]);
     if (path === "api/payments/options") {
       const { project, player } = await requirePlayer(request);
       return paymentOptions(request, project, player.playerId);
@@ -13296,6 +13677,9 @@ export function createApp(deps: AppDeps): App {
     if (parts[0] === "api" && parts[1] === "support" && parts[2] === "leaderboards" && parts.length === 4) {
       return leaderboardPage(request, await requireSupportGrant(request), parts[3], "support");
     }
+    // The project's purchases across its players: for its server, and for the dashboard without saying whose they are.
+    if (path === "api/server/purchases") return projectPurchases(request, await requireSecretKey(request), "server");
+    if (path === "api/support/purchases") return projectPurchases(request, await requireSupportGrant(request), "support");
     // What an id is: /api/entities/<id> for a signed-in player (a budget of its own), /api/server/entities/<id> for a server.
     if (parts[0] === "api" && parts[1] === "entities" && parts.length === 3) {
       const { project, player } = await requirePlayer(request);

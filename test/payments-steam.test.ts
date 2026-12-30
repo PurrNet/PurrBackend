@@ -335,6 +335,22 @@ test("finishing twice answers the same payment and never finalizes twice", async
   assert.equal(steam.requests.filter((r) => r.url.includes("/FinalizeTxn/")).length, finalizes);
 });
 
+test("settle only asks Steam how the order stands: it never finalizes, so it never charges anyone", async () => {
+  const steam = fakeSteam();
+  const ctx = context(steam.http);
+  const { storeRef } = await steamProvider.checkout!(ctx, order());
+  const asked = finishOrder(storeRef!);
+  assert.equal(await steamProvider.settle!(ctx, asked), "pending");
+  steam.approve(storeRef!);
+  assert.equal(await steamProvider.settle!(ctx, asked), "pending", "approved, not captured: still not paid");
+  assert.ok(!steam.requests.some((r) => r.url.includes("FinalizeTxn")));
+  const paid = await steamProvider.finish!(ctx, asked, {});
+  assert.deepEqual(await steamProvider.settle!(ctx, asked), paid, "captured: the same payment finish answers");
+  steam.deny(storeRef!);
+  assert.equal(await steamProvider.settle!(ctx, asked), "failed");
+  assert.equal(await steamProvider.settle!(ctx, finishOrder(null)), "failed", "never started on Steam");
+});
+
 test("a FinalizeTxn that Steam already committed (error 6) still reads as paid", async () => {
   const steam = fakeSteam();
   const ctx = context(steam.http);
@@ -584,3 +600,24 @@ function refusedSync(fn: () => unknown, status: number, code: string) {
   }
   assert.fail(`expected a refusal ${status} ${code}`);
 }
+
+test("Steam is asked in hundredths of every currency, whatever its own smallest unit, and what was paid reads back in ours", async () => {
+  // Our prices are in the currency's own smallest unit: 1000 is 1000 yen, 1500 is 1.500 dinars.
+  for (const [currency, price, sent, paid] of [["JPY", 1000, "100000", 1100], ["KRW", 15000, "1500000", 16500], ["KWD", 1500, "150", 1650], ["EUR", 459, "459", 505]] as const) {
+    const steam = fakeSteam({ currency });
+    const sold = { ...product, prices: { [currency]: price } };
+    const started = await steamProvider.checkout!(context(steam.http), { ...order(), product: sold });
+    const init = steam.requests.find((r) => r.url.includes("/InitTxn/"))!;
+    assert.equal(new URLSearchParams(String(init.body)).get("amount[0]"), sent, currency);
+    steam.approve(started.storeRef!);
+    const payment = await steamProvider.finish!(context(steam.http), { ...finishOrder(started.storeRef!), product: sold }, {});
+    assert.ok(typeof payment === "object");
+    assert.deepEqual(payment.paid, { amount: paid, currency });
+  }
+});
+
+test("a price Steam cannot charge exactly is refused before an order is started", async () => {
+  const steam = fakeSteam({ currency: "KWD" });
+  await refused(steamProvider.checkout!(context(steam.http), { ...order(), product: { ...product, prices: { KWD: 1505 } } }), 409, "currency_unavailable");
+  assert.ok(!steam.requests.some((r) => r.url.includes("/InitTxn/")));
+});

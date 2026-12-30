@@ -271,7 +271,7 @@ test("the admin key touches no player: it is refused on every server route and e
     ["GET", `${alice.server}/data`], ["GET", `${alice.server}/data/loadout`], ["PUT", `${alice.server}/data/loadout`],
     ["DELETE", `${alice.server}/data/loadout`], ["POST", `${alice.server}/data`], ["GET", `${alice.server}/files`], ["GET", `${alice.server}/files/a`],
     ["PUT", `${alice.server}/files/a`], ["GET", `${alice.server}/export`], ["DELETE", alice.server],
-    ["GET", "/api/server/publisher/data"], ["GET", "/api/server/publisher/data/news"],
+    ["GET", "/api/server/publisher/data"], ["GET", "/api/server/publisher/data/news"], ["GET", "/api/server/purchases"],
     ["GET", "/api/server/project/data"], ["GET", "/api/server/project/data/xpBoost"], ["PUT", "/api/server/project/data/xpBoost"],
     ["DELETE", "/api/server/project/data/xpBoost"], ["POST", "/api/server/project/data"],
     ["GET", "/api/server/imports/playfab/A1B2"], ["PUT", "/api/server/imports/playfab/A1B2"], ["DELETE", "/api/server/imports/playfab/A1B2"],
@@ -357,7 +357,7 @@ test("the admin key touches no player: it is refused on every server route and e
     assert.deepEqual([res.status, res.body.code], [403, "public_key_required"], `${method} ${path}`);
   }
   // Nor read a leaderboard through the support view: that is the website's grant, never a key.
-  for (const path of ["/api/support/leaderboards/highscore", `/api/support/players/${alice.playerId}/data`]) {
+  for (const path of ["/api/support/leaderboards/highscore", "/api/support/purchases", `/api/support/players/${alice.playerId}/data`]) {
     const res = await call(app, "GET", path, { key: ADMIN });
     assert.deepEqual([res.status, res.body.code], [403, "support_grant_required"], path);
   }

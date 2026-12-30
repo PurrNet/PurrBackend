@@ -4895,6 +4895,27 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     assert.deepEqual(await s.inventory.fulfillmentsDue(at(59), at(60), 10), []);
   });
 
+  test(`${name}: what stores are owed is taken by when it was due, a few per owner, and by provider`, async () => {
+    // Taken by the order's age, a project's old checkouts that could never be closed kept every newer delivery waiting.
+    const s = await ready();
+    const other = "project:p2:scope:production";
+    const make = async (owner: string, provider: string, created: number, due: number) => {
+      const o = order({ provider, createdAt: at(created) });
+      assert.ok((await apply(s, "p", [gems(1)], { order: o, generation: "" }, owner)).ok);
+      assert.equal(await s.inventory.setFulfillment(owner, "p", o.id, { receipt: `r-${o.id}`, dueAt: at(due) }), true);
+      return o.id;
+    };
+    const old = [await make(OWNER, "store", 0, 9), await make(OWNER, "store", 1, 9), await make(OWNER, "store", 2, 9)];
+    const waitedLonger = await make(other, "store", 8, 5);
+    const closing = await make(OWNER, "web", 0, 4);
+    const taken = async (limit: number, options: Parameters<InventoryStore["fulfillmentsDue"]>[3]) =>
+      (await s.inventory.fulfillmentsDue(at(10), at(30), limit, options)).map((d) => d.id).sort();
+    assert.deepEqual(await taken(1, { except: ["web"] }), [waitedLonger], "the longest due first, whatever the order's age");
+    assert.deepEqual(await taken(10, { except: ["web"], perOwner: 2 }), [old[0], old[1]].sort(), "at most so many of one owner");
+    assert.deepEqual(await taken(10, { only: ["web"] }), [closing]);
+    assert.deepEqual(await taken(10, {}), [old[2]], "the rest");
+  });
+
   test(`${name}: a store's transaction grants once: again by the same player answers that order, by anyone else nothing`, async () => {
     const s = await ready();
     const first = order({ transactionId: "tx-shared" });
@@ -5020,6 +5041,12 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     assert.deepEqual(await s.inventory.createOrder(OWNER, "p", pending({ provider: "store" }), daysLater), { ok: false, reason: "product_limit", limit: 1 });
     // Only the pending cap is on the clock: it does not count there any more.
     assert.ok((await s.inventory.createOrder(OWNER, "p", pending({ product: "other", provider: "web" }), { ...daysLater, productLimit: undefined, maxPending: 1 })).ok);
+    // Weeks later no store still takes the payment, so a checkout nobody ever heard of again holds it no longer; a
+    // payment that still came would be granted or kept as paid.
+    const weeksLater = { ...options, at: new Date(Date.parse(at(0)) + 21 * 24 * 3600_000).toISOString() };
+    const freed = pending({ provider: "store", createdAt: weeksLater.at });
+    assert.ok((await s.inventory.createOrder(OWNER, "p", freed, weeksLater)).ok);
+    await s.inventory.updateOrder(OWNER, "p", freed.id, { state: "failed" }, { at: weeksLater.at, generation: "" });
     // Ended by the store's word: its place is free.
     assert.ok(await s.inventory.updateOrder(OWNER, "p", web.id, { state: "failed" }, { at: daysLater.at, generation: "" }));
     assert.ok((await s.inventory.createOrder(OWNER, "p", pending({ provider: "store" }), daysLater)).ok);
@@ -5080,7 +5107,13 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     const failed = pending();
     await s.inventory.createOrder(OWNER, "q", failed, { at: at(0), maxPending: 3 });
     assert.equal((await s.inventory.updateOrder(OWNER, "q", failed.id, { state: "failed" }, { at: at(1) }))?.state, "failed");
-    assert.equal((await apply(s, "q", [gems(5)], { completeOrder: { id: failed.id, transactionId: "x", sandbox: false, paid: null } })).ok, false);
+    // The store's later word that it was paid still lands: it has the money. Granted, or recorded when the grant is refused.
+    assert.ok((await apply(s, "q", [gems(5)], { completeOrder: { id: failed.id, transactionId: "x", sandbox: false, paid: null } })).ok);
+    const other = pending();
+    await s.inventory.createOrder(OWNER, "q", other, { at: at(0), maxPending: 3 });
+    await s.inventory.updateOrder(OWNER, "q", other.id, { state: "failed" }, { at: at(1) });
+    const recorded = await s.inventory.recordPayment(OWNER, "q", other.id, { transactionId: "y", sandbox: false, paid: null }, { at: at(2) });
+    assert.deepEqual(recorded.ok && [recorded.order.state, recorded.order.transactionId], ["paid", "y"]);
   });
 
   test(`${name}: a product's limit counts the player's granted and refunded orders of it, in the same step`, async () => {
@@ -5174,6 +5207,86 @@ export function paymentOrderContract(name: string, create: () => Promise<Invento
     await s.inventory.recordPayment(OWNER, "p", late.id, { ...payment, transactionId: "tx-late" }, { at: at(1), writeId: "late" });
     await s.inventory.deleteWrittenBy(OWNER, "p", "late");
     assert.equal(await s.inventory.findOrder(OWNER, { id: late.id }, at(1)), null);
+  });
+
+  test(`${name}: what a checkout asked for and why a paid order waits are kept on the order, and in no order as answered`, async () => {
+    const s = await ready();
+    const o = pending();
+    const asked = '{"sandbox":false,"sku":"x"}';
+    const recordOf = async (id: string) => (await s.inventory.ordersOf(OWNER, { at: at(3), limit: 10, id }))[0];
+    assert.ok((await s.inventory.createOrder(OWNER, "p", o, { at: at(0), maxPending: 10 })).ok);
+    assert.deepEqual(await recordOf(o.id), { ...o, playerId: "p", asked: null, problem: null });
+    const updated = await s.inventory.updateOrder(OWNER, "p", o.id, { storeRef: "r", asked }, { at: at(1) });
+    assert.deepEqual(updated, { ...o, storeRef: "r", updatedAt: at(1) });
+    const payment = { transactionId: "tx-asked", sandbox: false, paid: null };
+    const recorded = await s.inventory.recordPayment(OWNER, "p", o.id, { ...payment, problem: "payment_mismatch" }, { at: at(2) });
+    assert.deepEqual(recorded.ok && Object.keys(recorded.order).sort(), Object.keys(o).sort());
+    assert.deepEqual([(await recordOf(o.id)).asked, (await recordOf(o.id)).problem], [asked, "payment_mismatch"]);
+    // Granted after all: nothing is wrong with it any more.
+    assert.ok((await apply(s, "p", [gems(5)], { completeOrder: { id: o.id, ...payment } })).ok);
+    assert.deepEqual([(await recordOf(o.id)).state, (await recordOf(o.id)).asked, (await recordOf(o.id)).problem], ["granted", asked, null]);
+    // An order may be made with it (a second payment on one checkout).
+    const again = pending();
+    await s.inventory.createOrder(OWNER, "p", again, { at: at(0), maxPending: 10, asked });
+    assert.equal((await recordOf(again.id)).asked, asked);
+  });
+
+  test(`${name}: a checkout the store refused is dropped: only a pending order of the player and generation, never one paid or ended`, async () => {
+    const s = await ready();
+    const left = async () => (await s.inventory.orders(OWNER, "p", { at: at(1) })).map((x) => x.state);
+    const o = pending();
+    await s.inventory.createOrder(OWNER, "p", o, { at: at(0), maxPending: 10, generation: "" });
+    assert.equal(await s.inventory.dropOrder(OWNER, "q", o.id, {}), false, "another player's");
+    assert.equal(await s.inventory.dropOrder("project:p2:scope:production", "p", o.id, {}), false, "another project's");
+    assert.equal(await s.inventory.dropOrder(OWNER, "p", o.id, { generation: "7" }), false, "another account's");
+    assert.deepEqual(await left(), ["pending"]);
+    assert.equal(await s.inventory.dropOrder(OWNER, "p", o.id, { generation: "" }), true);
+    assert.deepEqual([await left(), await s.inventory.dropOrder(OWNER, "p", o.id, {})], [[], false]);
+    const paid = pending();
+    await s.inventory.createOrder(OWNER, "p", paid, { at: at(0), maxPending: 10 });
+    assert.ok((await s.inventory.recordPayment(OWNER, "p", paid.id, { transactionId: "tx-not-dropped", sandbox: false, paid: null }, { at: at(1) })).ok);
+    assert.equal(await s.inventory.dropOrder(OWNER, "p", paid.id, {}), false);
+    const ended = pending();
+    await s.inventory.createOrder(OWNER, "p", ended, { at: at(0), maxPending: 10 });
+    await s.inventory.updateOrder(OWNER, "p", ended.id, { state: "failed" }, { at: at(1) });
+    assert.equal(await s.inventory.dropOrder(OWNER, "p", ended.id, {}), false);
+    assert.deepEqual((await left()).sort(), ["failed", "paid"]);
+  });
+
+  test(`${name}: an owner's orders are listed across its players, newest first, by state, store, transaction or player, in pages`, async () => {
+    const s = await ready();
+    const day = 24 * 60;
+    const list = async (filter: Partial<Parameters<InventoryStore["ordersOf"]>[1]> = {}, owner = OWNER) =>
+      (await s.inventory.ordersOf(owner, { at: at(day), limit: 10, ...filter })).map((x) => x.id);
+    const old = pending({ createdAt: at(0) });
+    const granted = order({ createdAt: at(1), transactionId: "tx-g" });
+    const paid = pending({ createdAt: at(2), provider: "web" });
+    const open = pending({ createdAt: at(3) });
+    const same = pending({ createdAt: at(3), product: "other" });
+    const elsewhere = pending({ createdAt: at(4) });
+    await s.inventory.createOrder(OWNER, "p", old, { at: at(0), maxPending: 10 });
+    assert.ok((await apply(s, "q", [gems(1)], { order: granted })).ok);
+    await s.inventory.createOrder(OWNER, "q", paid, { at: at(2), maxPending: 10 });
+    await s.inventory.recordPayment(OWNER, "q", paid.id, { transactionId: "tx-p", sandbox: false, paid: null, problem: "stack_limit" }, { at: at(2) });
+    await s.inventory.createOrder(OWNER, "p", open, { at: at(3), maxPending: 10 });
+    await s.inventory.createOrder(OWNER, "q", same, { at: at(3), maxPending: 10 });
+    await s.inventory.createOrder("project:p2:scope:production", "p", elsewhere, { at: at(4), maxPending: 10 });
+    assert.deepEqual(await list(), [same.id, open.id, paid.id, granted.id, old.id]);
+    assert.deepEqual(await list({}, "project:p2:scope:production"), [elsewhere.id]);
+    assert.deepEqual(await list({ id: elsewhere.id }), [], "another project's order is none");
+    // As read at that time: one pending a day is failed.
+    assert.deepEqual(await list({ state: "pending" }), [same.id, open.id]);
+    assert.deepEqual(await list({ state: "failed" }), [old.id]);
+    assert.deepEqual(await list({ state: "paid" }), [paid.id]);
+    assert.deepEqual(await list({ state: "granted" }), [granted.id]);
+    assert.deepEqual(await list({ provider: "web" }), [paid.id]);
+    assert.deepEqual(await list({ state: "paid", provider: "store" }), []);
+    assert.deepEqual(await list({ transactionId: "tx-g" }), [granted.id]);
+    assert.deepEqual(await list({ playerId: "p" }), [open.id, old.id]);
+    // Pages go on after the last one shown, ones made in the same moment included.
+    assert.deepEqual(await list({ limit: 1 }), [same.id]);
+    assert.deepEqual(await list({ limit: 2, before: { createdAt: at(3), id: same.id } }), [open.id, paid.id]);
+    assert.deepEqual(await list({ state: "paid", before: { createdAt: at(2), id: paid.id } }), []);
   });
 
   test(`${name}: an order write decided before a deletion began is refused in its own step`, async (t) => {

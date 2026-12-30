@@ -344,6 +344,7 @@ export const googlePlayProvider: PaymentProvider = {
   id: "google-play",
   title: "Google Play",
   flow: "receipt",
+  untried: true,
   platforms: ["android"],
   buyerToken: "id64",
   settings: [

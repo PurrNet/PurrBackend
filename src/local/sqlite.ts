@@ -895,6 +895,14 @@ const MIGRATIONS: string[] = [
   ALTER TABLE player_entities ADD COLUMN renamed_at TEXT;
   ALTER TABLE player_accounts ADD COLUMN renamed_at TEXT;
   `,
+  // What a checkout asked its store to charge for and why a paid order waits (ports.ts OrderRecord), and an owner's
+  // orders listed newest first, the paid ones waiting for their grant apart (`InventoryStore.ordersOf`).
+  `
+  ALTER TABLE player_orders ADD COLUMN asked TEXT;
+  ALTER TABLE player_orders ADD COLUMN problem TEXT;
+  CREATE INDEX idx_player_orders_owner ON player_orders (owner_id, created_at, id);
+  CREATE INDEX idx_player_orders_paid ON player_orders (owner_id, created_at, id) WHERE state = 'paid';
+  `,
 ];
 
 /** `dataProjectOf` (ports.ts) in SQLite. `project:` and `imports:` are both 8 characters long; `publisher:` is 10. */

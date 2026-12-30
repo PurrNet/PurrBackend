@@ -38,13 +38,16 @@ test("a notice goes to the website's ops route with the shared secret, and a web
   }) as typeof globalThis.fetch;
   const warnings: string[] = [];
   const notices = createWebsiteOpsNotices({ websiteUrl: "https://purrnet.test", sharedSecret: SECRET, fetch, warn: (m) => warnings.push(m) });
-  const notice: OpsNotice = { kind: "project_data", projectId: "p1", bytes: 850, maxBytes: 1000, level: 80 };
+  const notice: OpsNotice = { kind: "payments", projectId: "p1", provider: "stripe", problem: "store_failing" };
   assert.equal(await notices.send(notice), true);
   assert.deepEqual(calls[0], { url: ENDPOINT, auth: `Bearer ${SECRET}`, redirect: "error", body: notice });
   assert.equal(await notices.send(notice), false);
   assert.equal(await notices.send(notice), false);
   assert.equal(warnings.length, 2);
-  for (const warning of warnings) assert.ok(!warning.includes(SECRET), "the secret is never logged");
+  for (const warning of warnings) {
+    assert.ok(!warning.includes(SECRET), "the secret is never logged");
+    assert.match(warning, /payments stripe store_failing/);
+  }
 });
 
 test("a project's stored data at 80% and at 100% of its bound sends one notice each, with its numbers and nothing it stored", async () => {
@@ -86,7 +89,7 @@ test("a project's stored data at 80% and at 100% of its bound sends one notice e
   assert.equal(sent.length, 1, "80% is sent once, not on every write");
   assert.equal(await put("d", 300), 403);
   assert.equal(sent.length, 2);
-  assert.deepEqual([sent[1].kind, sent[1].level], ["project_data", 100]);
+  assert.ok(sent[1].kind === "project_data" && sent[1].level === 100);
   assert.ok(!JSON.stringify(sent).includes("xxx"), "nothing stored is sent");
 });
 

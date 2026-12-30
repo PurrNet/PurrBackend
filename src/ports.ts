@@ -1807,6 +1807,50 @@ export interface PaymentOrder {
   updatedAt: string;
 }
 
+/** An order with whose it is and what is kept with it, which no player reads (`InventoryStore.ordersOf`). */
+export interface OrderRecord extends PaymentOrder {
+  playerId: string;
+  /** What its checkout asked the store to charge for (`CheckoutAsked`), as JSON text; null when the store says no such thing. */
+  asked: string | null;
+  /** While `paid`: the code its grant was refused with when the payment was recorded. */
+  problem: string | null;
+}
+
+/** Which of an owner's orders `InventoryStore.ordersOf` answers; what is left out is not asked about. */
+export interface OrderFilter {
+  /** The time states are read at (`OrderState`). */
+  at: string;
+  limit: number;
+  id?: string;
+  state?: OrderState;
+  provider?: string;
+  transactionId?: string;
+  playerId?: string;
+  /** Only orders after this one in the list: the last one of the page before. */
+  before?: { createdAt: string; id: string };
+}
+
+/** A payment the store confirmed whose grant was refused (`InventoryStore.recordPayment`), and with which code (`OrderRecord.problem`). */
+export interface RecordedPayment {
+  transactionId: string;
+  sandbox: boolean;
+  paid: { amount: number; currency: string } | null;
+  problem?: string;
+}
+
+/**
+ * The operator's switches over what is sold while payments are on. None of them stops what was begun: a checkout still
+ * finishes, and a store's notifications and refunds are always heard.
+ */
+export interface PaymentSales {
+  /** No new checkout starts anywhere. A receipt is still redeemed: its store took the money before we hear of it. */
+  closing: boolean;
+  /** The stores that may sell (checkouts and receipts), or null: every one but those nobody has tried (`untried`). */
+  providers: readonly string[] | null;
+  /** Projects that may sell nothing (checkouts and receipts). */
+  closedProjects: readonly string[];
+}
+
 /** A checkout's completion: the store confirmed the payment (`VerifiedPayment`). */
 export interface OrderCompletion {
   id: string;
@@ -1818,6 +1862,11 @@ export interface OrderCompletion {
 /** Pending orders one player may have at a time, and how long one stays pending. */
 export const MAX_PENDING_ORDERS = 10;
 export const ORDER_PENDING_MS = 24 * 60 * 60_000;
+/**
+ * The longest an order nobody heard of again keeps its place in a product's limit: past the longest a store's page takes
+ * a payment (Xsolla's token: 14 days) and the days a store keeps sending its notification (Stripe: three).
+ */
+export const ORDER_HELD_MS = 20 * 24 * 60 * 60_000;
 
 export type OrderCreateResult =
   | { ok: true; order: PaymentOrder }
@@ -2412,8 +2461,9 @@ export interface InventoryStore {
    *   `TransactionMarker`): read in the same step, under a lock per project and transaction (PostgreSQL) or the one
    *   writer (SQLite), so two scopes' redeems at once never both land. That read crosses the owners of one project, by
    *   exact provider and transaction id, and answers only whether one exists: never the order, its player or scope.
-   * - `completeOrder` (a checkout paid): the player's order of this id and generation, still `pending` as stored (or
-   *   `paid` with this same transaction: a grant tried again), becomes `granted` with the transaction, `sandbox` and
+   * - `completeOrder` (a checkout paid): the player's order of this id and generation, still `pending` as stored, or
+   *   `failed` (it ended unpaid, and the store's later word is that it was paid), or `paid` with this same transaction (a
+   *   grant tried again), becomes `granted` with the transaction, `sandbox` and
    *   `paid`, and `operations` granted; `order_not_found`, `order_closed` or `transaction_used` otherwise.
    * - `refundOrder`: the player's `granted` (or `paid`) order of this id becomes `refunded`; `operations` is empty,
    *   and the store makes one `reclaim` per line granted (none for a `paid` one): what the player holds of it is
@@ -2433,40 +2483,52 @@ export interface InventoryStore {
    * of this generation may be pending and younger than `ORDER_PENDING_MS` at `at`, counted in the same step. With
    * `productLimit`, the player's orders of the same product that count toward it (paid, granted, refunded) plus those still
    * pending must leave room for this one, or `product_limit`: nobody is sent to pay for what they could not receive.
-   * A pending order counts toward the product's limit while younger than `ORDER_PENDING_MS`, and at any age when its
-   * provider is in `heldProviders`: a store that takes the payment on its own page and tells us later (Stripe, Xsolla)
-   * may confirm it days after, so its place is kept until the store says it ended (`updateOrder` to `failed`) or it is
-   * paid, never released on our clock alone. `maxPending` stays on the clock.
+   * A pending order counts toward the product's limit while younger than `ORDER_PENDING_MS`, and up to `ORDER_HELD_MS`
+   * when its provider is in `heldProviders`: a store that takes the payment on its own page and tells us later (Stripe,
+   * Xsolla) may confirm it days after, so its place is kept until the store says it ended (`updateOrder` to `failed`),
+   * it is paid, or no store would still take the payment. One that came even then is granted or kept as `paid`.
+   * `maxPending` stays on the clock.
    */
   createOrder(
     ownerId: string,
     playerId: string,
     order: PaymentOrder,
-    options: { at: string; maxPending: number; productLimit?: number; heldProviders?: readonly string[] } & WriteFence
+    options: { at: string; maxPending: number; productLimit?: number; heldProviders?: readonly string[]; asked?: string } & WriteFence
   ): Promise<OrderCreateResult>;
   /**
-   * Changes the player's order of this id and generation while it is `pending` as stored: its `storeRef`, or `state`
-   * `failed` (the checkout ended unpaid). Null when there is no such pending order; nothing changed.
+   * Changes the player's order of this id and generation while it is `pending` as stored: its `storeRef`, what it
+   * asked for (`OrderRecord.asked`), or `state` `failed` (the checkout ended unpaid). Null when there is no such pending
+   * order; nothing changed.
    */
   updateOrder(
     ownerId: string,
     playerId: string,
     id: string,
-    change: { storeRef?: string; state?: "failed" },
+    change: { storeRef?: string; asked?: string; state?: "failed" },
     options: { at: string } & WriteFence
   ): Promise<PaymentOrder | null>;
   /**
-   * Records a checkout paid at the store whose grant was refused: the player's `pending` order of this id and
-   * generation becomes `paid`, with the transaction, `sandbox` and `paid`, fenced. The transaction is checked unique in
+   * Removes the player's order of this id and generation while it is `pending` as stored: its store refused the checkout
+   * for what the player sent, so there is no page anyone could pay on. False when there is no such pending order.
+   */
+  dropOrder(ownerId: string, playerId: string, id: string, fence: WriteFence): Promise<boolean>;
+  /**
+   * Records a checkout paid at the store whose grant was refused: the player's `pending` (or `failed`: paid after it
+   * ended) order of this id and generation becomes `paid`, with the transaction, `sandbox` and `paid`, fenced. The transaction is checked unique in
    * the same step, as `apply` does (`transaction_used`). The same payment recorded again answers the order as it is.
    */
   recordPayment(
     ownerId: string,
     playerId: string,
     id: string,
-    payment: { transactionId: string; sandbox: boolean; paid: { amount: number; currency: string } | null },
+    payment: RecordedPayment,
     options: { at: string } & WriteFence
   ): Promise<OrderPaymentResult>;
+  /**
+   * The owner's orders across its players, newest first (as `orders`), at most `filter.limit`: the studio's own list of
+   * what was bought, and one order with what no player reads (`OrderRecord`). Read only, like `findOrder`.
+   */
+  ordersOf(ownerId: string, filter: OrderFilter): Promise<OrderRecord[]>;
   /** The player's orders, newest first (by `createdAt`, then id), at most `limit` (all when left out), or the one `id`. States read at `at`. */
   orders(ownerId: string, playerId: string, options: { at: string; limit?: number; id?: string }): Promise<PaymentOrder[]>;
   /** How many of `product` the player bought: the quantities of their paid, granted and refunded orders of it, summed by the store. */
@@ -2481,10 +2543,17 @@ export interface InventoryStore {
   setFulfillment(ownerId: string, playerId: string, id: string, fulfillment: { receipt: string; dueAt: string } | null, fence?: WriteFence): Promise<boolean>;
   /**
    * Takes up to `limit` orders whose store is still owed its word (`setFulfillment`) and due at `at` or before, of every
-   * owner, the oldest order first, and moves each one's due time to `leaseUntil` in the same step, so no two instances
-   * try one at once. Read across owners like `pendingObjects`, for the sweep alone (`App.retryFulfillments`).
+   * owner, the longest due first, and moves each one's due time to `leaseUntil` in the same step, so no two instances
+   * try one at once. At most `perOwner` of one owner (all when left out), so one project's never keep the others'
+   * waiting; `only` these providers' orders, or all `except` these. Read across owners like `pendingObjects`, for the
+   * sweep alone (`App.retryFulfillments`).
    */
-  fulfillmentsDue(at: string, leaseUntil: string, limit: number): Promise<OwedFulfillment[]>;
+  fulfillmentsDue(
+    at: string,
+    leaseUntil: string,
+    limit: number,
+    options?: { perOwner?: number; only?: readonly string[]; except?: readonly string[] }
+  ): Promise<OwedFulfillment[]>;
   /**
    * The owner's order with exactly this id, or of exactly this provider and transaction id, or null. A read across the
    * players of one owner by exact key, like `findTrade`: a webhook finds whose order it is (`playerId`) before acting
@@ -2939,12 +3008,22 @@ export interface HostingNotices {
 }
 
 /**
- * What operators are told (the website posts its ops alert): a project's stored data at 80% or 100% of its bound, or
- * the database at 80% or 100% of its capacity. Numbers and the project id only, never anything stored.
+ * What operators are told (the website posts its ops alert): a project's stored data at 80% or 100% of its bound,
+ * the database at 80% or 100% of its capacity, or payments of a project's store going wrong. Numbers and the project id
+ * only, never anything stored.
  */
 export type OpsNotice =
   | { kind: "project_data"; projectId: string; bytes: number; maxBytes: number; level: 80 | 100 }
-  | { kind: "database_size"; bytes: number; capacityBytes: number; level: 80 | 100 };
+  | { kind: "database_size"; bytes: number; capacityBytes: number; level: 80 | 100 }
+  | { kind: "payments"; projectId: string; provider: string; problem: PaymentsProblem };
+
+/**
+ * - `mismatch`: a payment was not what its checkout asked for (a store's notice read wrong, or tampering).
+ * - `store_failing`: the store keeps failing or answering something unexpected.
+ * - `notifications_refused`: notifications keep failing the store's signature check (a wrong secret: nothing is granted).
+ * - `notifications_failing`: we keep failing to act on notifications that checked out.
+ */
+export type PaymentsProblem = "mismatch" | "store_failing" | "notifications_refused" | "notifications_failing";
 
 /** Sends an `OpsNotice`; true when it was taken. Never throws: a notice is best effort and never fails a write. */
 export interface OpsNotices {

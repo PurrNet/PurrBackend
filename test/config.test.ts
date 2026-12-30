@@ -49,6 +49,26 @@ test("payments are off unless PURR_BACKEND_PAYMENTS=on, whatever the sealing key
   assert.doesNotMatch(main, /payments: \{ key: config\.sealingKey/);
 });
 
+test("payments can be closing: new checkouts stop, and the key stays so what was started still finishes", () => {
+  const key = "ab".repeat(32);
+  const closing = loadConfig({ PURR_BACKEND_SEALING_KEY: key, PURR_BACKEND_PAYMENTS: "closing" });
+  assert.deepEqual([closing.paymentsKey, closing.paymentSales.closing], [Buffer.from(key, "hex"), true]);
+  assert.equal(loadConfig({ PURR_BACKEND_SEALING_KEY: key, PURR_BACKEND_PAYMENTS: "on" }).paymentSales.closing, false);
+  assert.throws(() => loadConfig({ PURR_BACKEND_PAYMENTS: "closing" }), (e: Error) => e.message.includes("PURR_BACKEND_SEALING_KEY"));
+  const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+  assert.match(main, /sales: config\.paymentSales/, "main.ts gives the app the operator's switches");
+});
+
+test("payment stores and projects: a name that is not one stops the start, so a typo never leaves a store selling", () => {
+  assert.deepEqual(loadConfig({}).paymentSales, { closing: false, providers: null, closedProjects: [] });
+  const set = loadConfig({ PURR_BACKEND_PAYMENTS_PROVIDERS: "steam, stripe", PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS: "p1,p2" }).paymentSales;
+  assert.deepEqual([set.providers, set.closedProjects], [["steam", "stripe"], ["p1", "p2"]]);
+  for (const bad of ["stripes", "steam;stripe", "Steam"]) {
+    assert.throws(() => loadConfig({ PURR_BACKEND_PAYMENTS_PROVIDERS: bad }), (e: Error) => e.message.includes("PURR_BACKEND_PAYMENTS_PROVIDERS"), bad);
+  }
+  assert.throws(() => loadConfig({ PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS: "p 1" }), (e: Error) => e.message.includes("PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS"));
+});
+
 test("egress key: none means no hosted calls; a key of the wrong size, or the sealing key reused, stops the start", () => {
   assert.equal(loadConfig({}).egressKey, null);
   const key = "ef".repeat(32);

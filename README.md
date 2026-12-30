@@ -119,6 +119,8 @@ the same JSON as the player routes: one shape per concept, whoever asks.
 | `POST /api/server/tickets/verify` | redeem a server ticket |
 | `PUT`, `GET`, `DELETE /api/server/players/:playerId/ban` | ban, read, lift |
 | `GET /api/server/leaderboards/:name`, `GET /api/server/entities/:id` | as the player's |
+| `GET /api/server/purchases` | the project's purchases, newest first, across players: `state`, `provider`, `transactionId`, `id`, `playerId`, `before` (a page's `next`), `limit` (1-100) |
+| `POST /api/server/players/:playerId/purchases/:id/grant`, `.../refund` | grant a `paid` purchase again (`{ "acceptAmount": true }` takes an amount or item that is not what was asked for), or take one back |
 | `GET`, `POST /api/server/trades/:id[/approve\|/reject]` | trades waiting for server approval |
 | `/api/server/project/data[/:key]`, `GET /api/server/publisher/data[/:key]` | shared values: project data read and written, publisher data read |
 | `POST /api/server/functions/:name`, `POST /api/server/events` | call a function (`{ args, playerId? }`), raise a custom event |
@@ -402,11 +404,18 @@ set with the admin key (`/api/admin/payments/:provider`), sealed with AES-256-GC
 - A store transaction grants once per project and provider (409 `receipt_used` otherwise), even after the account is
   deleted. Receipts can be bound to their buyer with a per-player buyer token (`GET /api/payments/options`).
 - A sandbox payment never grants in `production`.
-- A paid checkout is never lost: if the grant is refused (a full stack, a limit), the order stays `paid` and the
-  grant is tried again.
+- A paid checkout is never lost: if the grant is refused (a full stack, a limit), the order stays `paid`, the
+  `payment.stuck` event is raised once, and the grant is tried again. `GET /api/server/purchases?state=paid` lists them,
+  each with why (`problem`).
+- What was paid must be what the checkout asked for. Otherwise the order stays `paid` (`payment_mismatch`) until the
+  game's server grants it with `acceptAmount` or refunds it.
+- A second payment on one checkout becomes an order of its own.
 - Refunds take back what the player still holds; the rest is recorded as `owed`.
 - Store notifications arrive at `POST /api/webhooks/payments/:webhookId` (`PURR_BACKEND_PUBLIC_URL` + that path),
   checked by signature.
+- An operator can stop new checkouts everywhere (`PURR_BACKEND_PAYMENTS=closing`), for a project or for a store, while
+  purchases already begun still finish. Apple and Google Play are refused until named in
+  `PURR_BACKEND_PAYMENTS_PROVIDERS`: they have not been tried against the real stores.
 
 ### Cloud code
 
@@ -436,7 +445,7 @@ A studio writes server functions and the game or its servers call them by name. 
 ### Events and rules
 
 The backend raises an event after a change it stored (`stat.changed`, `inventory.changed`, `payment.paid`,
-`payment.refunded`, `trade.done`, `friend.added`, `player.active`, `player.deleted`, and a server's
+`payment.stuck`, `payment.refunded`, `trade.done`, `friend.added`, `player.active`, `player.deleted`, and a server's
 `custom.<name>` via `POST /api/server/events`). A scope's **rules** (`/api/admin/events/rules`) call one of its
 functions when an event of a type, matching up to 8 conditions, happens. Delivery is queued, retried after 1, 5, 30
 and 120 minutes, and capped per player. A scope can also send chosen events to the project's PurrNet Telemetry
@@ -605,7 +614,10 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 409 | `trade_closed` | the offer is not open (an accept, cancel or decline) or not waiting for approval (an approve or reject; one past its `approvalWindow` is `expired`) | `state` (`done`, `cancelled`, `declined`, `expired`, `open`, `pending_approval`) |
 | 409 | `daily_limit` | a line above the item's `trading.dailyLimit`, or the caller's own trades today plus this one would pass it; nothing was changed | `item`, `limit`, `side`, `index` (an offer's line); `side` (a server's approve) |
 | 503 | `trades_unavailable` | this deployment's inventory store does not share its database with its friend store, so no trade can see blocks: none is made or read | |
-| 503 | `payments_unavailable` | payments are off on this deployment (`PURR_BACKEND_PAYMENTS` is not `on`): every payment route (purchases, options, webhooks, admin settings) is off | |
+| 503 | `payments_unavailable` | payments are off on this deployment (`PURR_BACKEND_PAYMENTS` is not `on`): every payment route (purchases, options, webhooks, admin settings) is off; or the store has no valid settings or price for this | |
+| 503 | `payments_closed` | the operator closed new purchases (`PURR_BACKEND_PAYMENTS=closing`); nothing was charged, and purchases already started still finish | |
+| 503 | `project_payments_closed` | the operator closed new purchases of this project; nothing was charged, and purchases already started still finish | |
+| 409 | `provider_closed` | this store may not sell on this deployment: no checkout starts and it cannot be switched on; its settings can be saved | `provider` |
 | 503 | `payment_settings_unreadable` | the project's settings for this provider do not open under this deployment's sealing key (another key, a damaged row); nothing was sent to a store | |
 | 503 | `functions_unavailable` | this deployment has no sealing key: every functions route is off | |
 | 503 | `function_settings_unreadable` | the scope's functions or signing keys do not open or read under this deployment's sealing key (another key, a damaged row), or a hosted registry names a function or version the scope does not keep | |
@@ -690,11 +702,17 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | 400 | `provider_flow` | a receipt provider asked to check out, or a checkout provider asked to redeem | `provider`, `flow` |
 | 409 | `provider_unavailable` | the provider is not switched on in this project and scope (or it is the test store, in production). The website's sign-in uses the same code for a sign-in provider (Steam, an OpenID issuer) it could not reach: start the sign-in again | `provider` |
 | 404 | `unknown_product` | no product of that id is sold through this provider here, or a receipt's store product maps to none (the same answer); nothing was granted | `product` (when it is a plain id) |
-| 409 | `product_unavailable` | a paid order's product is no longer in the catalog; nothing was granted, the order stays pending | `product` |
+| 409 | `product_unavailable` | a paid order's product is no longer in the catalog; nothing was granted, the order stays `paid` and is granted once the product is back | `product` |
+| 409 | `payment_mismatch` | what was paid is not what the checkout asked for (another amount, currency or item); the order stays `paid`: the game's server grants it with `{ "acceptAmount": true }` or refunds it | |
+| 400 | `invalid_state` | `?state=` is not `pending`, `paid`, `granted`, `failed` or `refunded` | |
+| 400 | `invalid_order_id`, `invalid_transaction_id` | `?id=` or `?transactionId=` of the purchase list is not one | |
+| 400 | `invalid_before` | `?before=` is not the `next` of a page of the purchase list | |
+| 409 | `purchases_open` | removing a store's settings while a purchase there is open (under 24 hours old): its payment could never be granted; nothing was removed. `?force=true` removes them anyway | `provider` |
+| 400 | `settings_refused` | the store refused the credentials being saved, or they may not do what is needed (a Stripe restricted key); nothing was saved | |
 | 400 | `receipt_invalid` | the receipt is missing or not what the store returns | |
 | 400 | `receipt_not_ours` | the receipt is for another app (bundle id, package name, app id) than the one the project set | |
 | 409 | `receipt_revoked` | the store says the purchase was refunded or revoked; nothing was granted | |
-| 503 | `webhook_retry` | a store's notification could not be acted on for now (the catalog changing under it, the account being deleted): the store sends it again | |
+| 503 | `webhook_retry` | a store's notification could not be acted on for now (the catalog changing under it, the account being deleted, too many at once): the store sends it again | |
 | 400 | `receipt_family_shared` | an App Store purchase shared by Family Sharing: only the buyer's own transaction is redeemed; nothing was granted | |
 | 409 | `receipt_used` | this store transaction already granted, to another player or in another scope of the project (the same player in the same scope gets their order back, 200); never says whose or where | |
 | 400 | `receipt_other_buyer` | the purchase carries another player's buyer token (Apple `appAccountToken`, Google `obfuscatedExternalAccountId`): it was bought for another account; nothing was granted, the purchase stays open | |
@@ -846,7 +864,9 @@ so ("our side") and never blames the request. Switch on `code`, never on the mes
 | `PURR_BACKEND_VALKEY_URL`, `_TLS`, `_PREFIX` | unset (limits per process) | shared rate limits across instances |
 | `PURR_BACKEND_PRIVACY_KEY` | required with website identity; else a random key in the data dir | at least 32 characters, the same on every instance, never changed |
 | `PURR_BACKEND_SEALING_KEY` | unset: payments and functions off | 32 bytes (64 hex or base64); seals provider and function secrets. `PURR_BACKEND_PAYMENTS_KEY` is its older name |
-| `PURR_BACKEND_PAYMENTS` | unset (off) | `on` turns payments on (needs the sealing key) |
+| `PURR_BACKEND_PAYMENTS` | unset (off) | `on` turns payments on (needs the sealing key); `closing` starts no new checkout while those begun still finish |
+| `PURR_BACKEND_PAYMENTS_PROVIDERS` | unset: every store but Apple and Google Play | the stores that may sell, by id, comma-separated (`steam,stripe`) |
+| `PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS` | unset | project ids that may sell nothing, comma-separated |
 | `PURR_BACKEND_PUBLIC_URL` | unset | where stores reach this service (webhooks, checkout return page) |
 | `PURR_BACKEND_EGRESS_KEY` | unset | Ed25519 key signing hosted calls' egress tokens (`npm run egress-key`); never the sealing key |
 | `PURR_BACKEND_HOSTING` | unset | `aws`: hosted cloud code on AWS (`infra/`); needs the `PURR_BACKEND_HOSTING_*` settings |

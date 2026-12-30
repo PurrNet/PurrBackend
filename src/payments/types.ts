@@ -158,6 +158,23 @@ export interface VerifiedPayment {
   quantity: number;
   /** What was paid, as the store reports it, for the order's record. Absent when the store does not say. */
   paid?: { amount: number; currency: string };
+  /**
+   * What the store says it charged for, to hold against what the checkout asked (`CheckoutAsked`): the price as asked
+   * for (never converted to the player's currency), and the store's items; null for what the notice does not say. A
+   * provider whose checkouts say `asked` gives it with every payment.
+   */
+  charged?: { price: { amount: number; currency: string } | null; items: { sku: string; quantity: number }[] | null };
+}
+
+/**
+ * What a checkout asked its store to charge for, kept on the order: a payment of anything else is not granted by itself
+ * (`paidAsAsked` in orders.ts). `price`: our own; `sku`: one of an item the store prices. `sandbox`: opened in the
+ * store's test mode, whatever the settings say by the time it is paid.
+ */
+export interface CheckoutAsked {
+  sandbox: boolean;
+  price?: { amount: number; currency: string };
+  sku?: string;
 }
 
 /** A checkout the app is starting: our order, the product, and who buys it. */
@@ -191,6 +208,8 @@ export interface CheckoutStarted {
   storeRef?: string;
   /** What `PaymentProvider.abandon` needs to close this checkout: kept sealed, in nothing a player or studio reads. */
   abandonRef?: string;
+  /** What the store was asked to charge for, when its notice says what it charged for (`VerifiedPayment.charged`). */
+  asked?: CheckoutAsked;
 }
 
 /** What a store's notification said, about one of our orders or one store transaction. */
@@ -232,6 +251,11 @@ export interface PaymentProvider {
    * app refuses to start a checkout with it there. Optional; left out, the provider says per payment (`sandbox`).
    */
   sandboxOnly?: boolean;
+  /**
+   * Nobody has bought through it for real yet: it cannot be switched on until the operator names it
+   * (`PURR_BACKEND_PAYMENTS_PROVIDERS`). Removed once it was tried against its live store.
+   */
+  untried?: boolean;
   /** The settings a studio fills in. */
   settings: readonly ProviderSettingField[];
   /**
@@ -277,6 +301,13 @@ export interface PaymentProvider {
     order: { id: string; storeRef: string | null; product: PaymentProduct },
     input: Readonly<Record<string, unknown>>
   ): Promise<VerifiedPayment | "pending" | "failed">;
+  /**
+   * With `finish`, for a store that takes the money when `finish` asks it to and tells nobody else (Steam): asks how the
+   * order stands, changing nothing. The app keeps every order it lets `finish` capture until it knows how that went; one
+   * it does not know of (our failure, a deploy, a lost answer) its sweep asks about here. "pending": not paid, may still
+   * be; "failed": never will be. Throws `PaymentError` (or anything) when the store did not say.
+   */
+  settle?(ctx: ProviderContext, order: { id: string; storeRef: string | null; product: PaymentProduct }): Promise<VerifiedPayment | "pending" | "failed">;
   /**
    * Checkout flow, for a store that never says a page was left unpaid (Xsolla): closes the checkout at the store, so
    * nobody can pay on it any more. `ref` is the checkout's `abandonRef`. "ended": the store said it is closed and unpaid,

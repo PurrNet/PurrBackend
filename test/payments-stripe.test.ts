@@ -490,6 +490,19 @@ test("setup refuses an answer without a signing secret", async () => {
   await assert.rejects(stripeProvider.setup!(context(stripe.http)), (error: unknown) => error instanceof PaymentError && error.status === 502);
 });
 
+test("a key Stripe refuses, or a restricted one that may not make webhooks, is said in plain words when the settings are saved", async () => {
+  for (const [status, said] of [[401, /refused the secret key/], [403, /Checkout Sessions.*write.*Webhook Endpoints.*write.*Balance.*read/i]] as const) {
+    const stripe = fakeStripe(() => ({ status, body: { error: { message: `key ${SECRET_KEY}` } } }));
+    await assert.rejects(stripeProvider.setup!(context(stripe.http)), (error: unknown) => {
+      assert.ok(error instanceof PaymentError);
+      assert.deepEqual([error.status, error.code], [400, "settings_refused"]);
+      assert.match(error.message, said);
+      assert.ok(!error.message.includes(SECRET_KEY));
+      return true;
+    });
+  }
+});
+
 test("the Test button proves the key with the balance and says which mode it is in", async () => {
   const stripe = fakeStripe((request) =>
     request.method === "GET" && request.url === "https://api.stripe.com/v1/balance" ? { status: 200, body: { object: "balance", livemode: false } } : undefined
@@ -505,4 +518,26 @@ test("the Test button proves the key with the balance and says which mode it is 
   assert.ok(!bad.message.includes(SECRET_KEY));
   const noSecret = await stripeProvider.testSettings!(context(stripe.http, { webhookSecret: "" }));
   assert.match(noSecret.message, /webhook/i);
+});
+
+test("Stripe is asked in the unit it takes for each currency, and what was paid reads back in ours", async () => {
+  // ISK and UGX have no decimals but Stripe takes them as if they had two; the ariary has none at Stripe.
+  for (const [currency, price, sent] of [["ISK", 5000, "500000"], ["UGX", 20000, "2000000"], ["MGA", 500000, "5000"], ["JPY", 500, "500"], ["KWD", 1500, "1500"], ["EUR", 459, "459"]] as const) {
+    const stripe = checkoutStripe();
+    await stripeProvider.checkout!(context(stripe.http), order({}, { ...product, prices: { [currency]: price } }));
+    assert.equal(form(stripe.requests[0]).get("line_items[0][price_data][unit_amount]"), sent, currency);
+    const body = event("checkout.session.completed", session({ amount_total: Number(sent), currency: currency.toLowerCase() }));
+    const result = await stripeProvider.webhook!(context(stripe.http), Buffer.from(body), new Headers({ "stripe-signature": sign(body) }));
+    assert.ok(result.ok && result.events[0]?.type === "paid");
+    assert.deepEqual(result.events[0].payment.paid, { amount: price, currency });
+  }
+});
+
+test("a price Stripe cannot charge exactly is refused before a session is made", async () => {
+  const stripe = checkoutStripe();
+  await assert.rejects(
+    stripeProvider.checkout!(context(stripe.http), order({}, { ...product, prices: { MGA: 150 } })),
+    (error: unknown) => error instanceof PaymentError && error.status === 400 && error.code === "currency_unavailable"
+  );
+  assert.equal(stripe.requests.length, 0);
 });

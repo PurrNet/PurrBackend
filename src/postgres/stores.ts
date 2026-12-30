@@ -22,6 +22,7 @@ import {
   NameTakenError,
   RenameCooldownError,
   cooldownUntil,
+  ORDER_HELD_MS,
   ORDER_PENDING_MS,
   PLAYER_ENTITY,
   PRIVACY_PRUNE_BATCH,
@@ -91,8 +92,12 @@ import { friendEntryOf, friendStateOf, planFriendWrite, type FriendRow } from ".
 import { approvalExpiry, offeredLines, planTrade, tradeStateAt, type TradeHolding, type TradeSidePlan } from "../trades.ts";
 import { applyInventory, checkDistinctItems, historyCutoff, instancesNamedBy, itemsTouchedBy, runOutCutoff, type InventoryHistoryDraft } from "../items.ts";
 import {
+  changedOrder,
+  matchesFilter,
+  newStoredOrder,
   orderIdOf,
   orderKeys,
+  orderRecord,
   orderStepOf,
   planOrder,
   planPayment,
@@ -992,6 +997,14 @@ const MIGRATIONS: string[] = [
   // server that charged them); null: never.
   `
   ALTER TABLE {s}.player_entities ADD COLUMN renamed_at TIMESTAMPTZ;
+  `,
+  // What a checkout asked its store to charge for and why a paid order waits (ports.ts OrderRecord), and an owner's
+  // orders listed newest first, the paid ones waiting for their grant apart (`InventoryStore.ordersOf`).
+  `
+  ALTER TABLE {s}.player_orders ADD COLUMN asked TEXT;
+  ALTER TABLE {s}.player_orders ADD COLUMN problem TEXT;
+  CREATE INDEX player_orders_owner ON {s}.player_orders (owner_id, created_at, id COLLATE "C");
+  CREATE INDEX player_orders_paid ON {s}.player_orders (owner_id, created_at, id COLLATE "C") WHERE state = 'paid';
   `,
 ];
 
@@ -3350,7 +3363,7 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
   // Payment orders: by id within the owner, by the player's index, by transaction (unique per owner and provider).
   const ordersTable = `${schema}.player_orders`;
   const orderColumns =
-    "id, player_id, provider, product, quantity, state, transaction_id, store_ref, sandbox, paid_amount, paid_currency, granted, owed, created_at, updated_at, generation, write_id";
+    "id, player_id, provider, product, quantity, state, transaction_id, store_ref, sandbox, paid_amount, paid_currency, granted, owed, created_at, updated_at, generation, write_id, asked, problem";
   type OrderRow = {
     id: string;
     player_id: string;
@@ -3369,6 +3382,8 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
     updated_at: Date;
     generation: string;
     write_id: string;
+    asked: string | null;
+    problem: string | null;
   };
   const orderOf = (row: OrderRow): StoredOrder => ({
     id: row.id,
@@ -3385,6 +3400,8 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
     createdAt: iso(row.created_at),
     updatedAt: iso(row.updated_at),
     playerId: row.player_id,
+    asked: row.asked,
+    problem: row.problem,
     generation: row.generation,
     writeId: row.write_id,
   });
@@ -3398,16 +3415,26 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
   };
   const putOrder = (client: PoolClient, ownerId: string, o: StoredOrder) =>
     client.query(
-      `INSERT INTO ${ordersTable} (owner_id, ${orderColumns}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+      `INSERT INTO ${ordersTable} (owner_id, ${orderColumns}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
        ON CONFLICT (owner_id, id) DO UPDATE SET state = EXCLUDED.state, transaction_id = EXCLUDED.transaction_id, store_ref = EXCLUDED.store_ref,
          sandbox = EXCLUDED.sandbox, paid_amount = EXCLUDED.paid_amount, paid_currency = EXCLUDED.paid_currency, granted = EXCLUDED.granted,
-         owed = EXCLUDED.owed, updated_at = EXCLUDED.updated_at, generation = EXCLUDED.generation, write_id = EXCLUDED.write_id`,
+         owed = EXCLUDED.owed, updated_at = EXCLUDED.updated_at, generation = EXCLUDED.generation, write_id = EXCLUDED.write_id,
+         asked = EXCLUDED.asked, problem = EXCLUDED.problem`,
       [
         ownerId, o.id, o.playerId, o.provider, o.product, o.quantity, o.state, o.transactionId, o.storeRef, o.sandbox,
         o.paid === null ? null : String(o.paid.amount), o.paid?.currency ?? null, JSON.stringify(o.granted), JSON.stringify(o.owed),
-        o.createdAt, o.updatedAt, o.generation, o.writeId,
+        o.createdAt, o.updatedAt, o.generation, o.writeId, o.asked, o.problem,
       ]
     );
+  // An owner's orders (`ordersOf`), a state read at the time ($3: `ORDER_PENDING_MS` before it). The paid ones, few among
+  // many, have an index and a statement of their own.
+  const orderFilter = `owner_id = $1
+       AND ($2::text IS NULL OR CASE WHEN state = 'pending' AND created_at <= $3::timestamptz THEN 'failed' ELSE state END = $2::text)
+       AND ($4::text IS NULL OR provider = $4::text) AND ($5::text IS NULL OR transaction_id = $5::text) AND ($6::text IS NULL OR player_id = $6::text)
+       AND ($7::timestamptz IS NULL OR created_at < $7::timestamptz OR created_at = $7::timestamptz AND id COLLATE "C" < $8::text COLLATE "C")
+     ORDER BY created_at DESC, id COLLATE "C" DESC LIMIT $9`;
+  const ownerOrders = `SELECT ${orderColumns} FROM ${ordersTable} WHERE ${orderFilter}`;
+  const ownerPaidOrders = `SELECT ${orderColumns} FROM ${ordersTable} WHERE state = 'paid' AND ${orderFilter}`;
   /** A write of `generation` that finds an order of the player of a newer one is late (`WriteFence`). */
   const ordersNotLate = async (client: PoolClient, ownerId: string, playerId: string, generation: string | undefined) => {
     if (generation === undefined) return;
@@ -4392,13 +4419,16 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
           // Under the player's lock: two checkouts at once count each other.
           const held = await client.query(
             `SELECT COALESCE(SUM(quantity), 0)::bigint AS n FROM ${ordersTable} WHERE owner_id = $1 AND player_id = $2 AND product = $3
-               AND (state IN ('paid', 'granted', 'refunded') OR state = 'pending' AND (created_at > $4 OR provider = ANY($6::text[])))
+               AND (state IN ('paid', 'granted', 'refunded') OR state = 'pending' AND (created_at > $4 OR created_at > $7 AND provider = ANY($6::text[])))
                AND ($5::text IS NULL OR generation = $5::text)`,
-            [ownerId, playerId, order.product, new Date(Date.parse(at) - ORDER_PENDING_MS).toISOString(), generation ?? null, [...(options.heldProviders ?? [])]]
+            [
+              ownerId, playerId, order.product, new Date(Date.parse(at) - ORDER_PENDING_MS).toISOString(), generation ?? null,
+              [...(options.heldProviders ?? [])], new Date(Date.parse(at) - ORDER_HELD_MS).toISOString(),
+            ]
           );
           if (Number(held.rows[0].n) + order.quantity > options.productLimit) return { ok: false, reason: "product_limit", limit: options.productLimit };
         }
-        const row: StoredOrder = { ...publicOrder(order), state: "pending", playerId, generation: generation ?? "", writeId: options.writeId ?? "" };
+        const row = newStoredOrder(order, playerId, options);
         await putOrder(client, ownerId, row);
         return { ok: true, order: publicOrder(row) };
       });
@@ -4410,15 +4440,19 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
         if (!found || found.playerId !== playerId) return null;
         if (options.generation !== undefined && isNewerGeneration(found.generation, options.generation)) throw new FencedError();
         if (found.state !== "pending" || (options.generation !== undefined && found.generation !== options.generation)) return null;
-        const updated: StoredOrder = {
-          ...found,
-          ...(change.storeRef !== undefined ? { storeRef: change.storeRef } : {}),
-          ...(change.state ? { state: change.state } : {}),
-          updatedAt: options.at,
-          writeId: options.writeId ?? found.writeId,
-        };
+        const updated = changedOrder(found, change, options);
         await putOrder(client, ownerId, updated);
         return publicOrder(updated);
+      });
+    },
+    async dropOrder(ownerId, playerId, id, fence) {
+      return transaction(pool, async (client) => {
+        await writePrelude(client, schema, [playerStep("inventory", ownerId, playerId), { fence, ownerId }]);
+        const dropped = await client.query(
+          `DELETE FROM ${ordersTable} WHERE owner_id = $1 AND player_id = $2 AND id = $3 AND state = 'pending' AND ($4::text IS NULL OR generation = $4::text)`,
+          [ownerId, playerId, id, fence.generation ?? null]
+        );
+        return (dropped.rowCount ?? 0) > 0;
       });
     },
     // Under the player's lock and the transaction's own, as `apply` takes them: never two orders with one transaction.
@@ -4447,6 +4481,25 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
       );
       return (result.rows as OrderRow[]).map((row) => publicOrder(orderOf(row), at));
     },
+    async ordersOf(ownerId, filter) {
+      const { id, transactionId, provider } = filter;
+      if (id !== undefined || (transactionId !== undefined && provider !== undefined)) {
+        const found = await readOrder(pool, ownerId, id !== undefined ? { id } : { provider: provider as string, transactionId: transactionId as string });
+        return found && matchesFilter(found, filter) ? [orderRecord(found, filter.at)] : [];
+      }
+      const result = await pool.query(filter.state === "paid" ? ownerPaidOrders : ownerOrders, [
+        ownerId,
+        filter.state ?? null,
+        new Date(Date.parse(filter.at) - ORDER_PENDING_MS).toISOString(),
+        provider ?? null,
+        transactionId ?? null,
+        filter.playerId ?? null,
+        filter.before?.createdAt ?? null,
+        filter.before?.id ?? null,
+        filter.limit,
+      ]);
+      return (result.rows as OrderRow[]).map((row) => orderRecord(orderOf(row), filter.at));
+    },
     async bought(ownerId, playerId, product) {
       const result = await pool.query(
         `SELECT COALESCE(SUM(quantity), 0)::bigint AS n FROM ${ordersTable} WHERE owner_id = $1 AND player_id = $2 AND product = $3
@@ -4463,17 +4516,23 @@ export function createPostgresInventoryStore(pool: Pool, schema: string, options
       );
       return (result.rowCount ?? 0) > 0;
     },
-    async fulfillmentsDue(at, leaseUntil, limit) {
-      // Taken and moved on in one statement; rows another instance is taking are skipped, not waited for.
+    async fulfillmentsDue(at, leaseUntil, limit, options = {}) {
+      // Taken and moved on in one statement; rows another instance is taking are skipped, not waited for. The due time is
+      // checked again on the locked row: one another instance took since the places were counted is no longer due.
       const result = await pool.query(
         `UPDATE ${ordersTable} AS o SET fulfill_due_at = $2
-         FROM (SELECT owner_id, id FROM ${ordersTable} WHERE fulfill_due_at IS NOT NULL AND fulfill_due_at <= $1
-               ORDER BY created_at, id LIMIT $3 FOR UPDATE SKIP LOCKED) AS due
+         FROM (SELECT d.owner_id, d.id FROM ${ordersTable} AS d
+               JOIN (SELECT owner_id, id, ROW_NUMBER() OVER (PARTITION BY owner_id ORDER BY fulfill_due_at, created_at, id) AS place
+                     FROM ${ordersTable} WHERE fulfill_due_at IS NOT NULL AND fulfill_due_at <= $1
+                       AND ($5::text[] IS NULL OR provider = ANY($5::text[])) AND provider <> ALL($6::text[])) AS p
+                 ON p.owner_id = d.owner_id AND p.id = d.id AND p.place <= $4
+               WHERE d.fulfill_due_at <= $1
+               ORDER BY d.fulfill_due_at, d.created_at, d.id LIMIT $3 FOR UPDATE OF d SKIP LOCKED) AS due
          WHERE o.owner_id = due.owner_id AND o.id = due.id
          RETURNING o.owner_id, o.player_id, o.id, o.provider, o.created_at, o.fulfill_receipt`,
-        [at, leaseUntil, limit]
+        [at, leaseUntil, limit, options.perOwner ?? limit, options.only ? [...options.only] : null, [...(options.except ?? [])]]
       );
-      // RETURNING gives no order: oldest first, as promised.
+      // RETURNING gives no order.
       return (result.rows as { owner_id: string; player_id: string; id: string; provider: string; created_at: Date; fulfill_receipt: string }[])
         .map((row) => ({
           ownerId: row.owner_id,
