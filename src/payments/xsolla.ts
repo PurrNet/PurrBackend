@@ -287,7 +287,7 @@ async function checkout(ctx: ProviderContext, order: CheckoutOrder): Promise<Che
 /**
  * Closes a checkout's payment page. Xsolla never says that a player left one, and its token lives 14 days, longer each
  * time it is used, so no clock of ours says when it is over: Xsolla is asked to end it. It refuses (409) once a payment
- * has begun with the token. Checked against developers.xsolla.com ("Invalidate token") on 2026-12-23, not yet live.
+ * has begun with the token. Both answers seen from Xsolla's sandbox on 2026-12-30.
  */
 async function abandon(ctx: ProviderContext, token: string): Promise<"ended" | "open"> {
   const settings = requireSettings(ctx);
@@ -385,9 +385,9 @@ function customOrderOf(part: Record<string, unknown>): string | undefined {
 }
 
 /**
- * A payment: our order, Xsolla's transaction id, sandbox or not, what was paid and what for. Checked against
- * developers.xsolla.com on 2026-12-30, not yet against a real notification: `custom_parameters` is beside `billing` in
- * a combined notice, and `dry_run` is 1 for a test payment and left out of a real one.
+ * A payment: our order, Xsolla's transaction id, sandbox or not, what was paid and what for. A separate `payment` was
+ * read from Xsolla's sandbox on 2026-12-30. The rest is from developers.xsolla.com, not yet seen: `custom_parameters`
+ * is beside `billing` in a combined notice, and `dry_run` is 1 for a test payment and left out of a real one.
  */
 function paidEvent(payload: Record<string, unknown>, billing: Record<string, unknown>): { event: WebhookEvent } | { reason: string } {
   const transaction = billing.transaction;

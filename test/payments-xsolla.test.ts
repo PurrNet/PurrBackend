@@ -322,6 +322,62 @@ test("a signed payment notification reads as paid for our order, with Xsolla's t
   ]);
 });
 
+test("a payment as Xsolla's sandbox really sends it is charged at the price and paid with the tax", async () => {
+  // Every field of a sandbox notification of 2026-12-30, with ids, address and email replaced.
+  const usd = (amount: number) => ({ currency: "USD", amount });
+  const none = { ...usd(0), percent: 0 };
+  const { body, headers } = signed({
+    notification_type: "payment",
+    settings: { project_id: 44056, merchant_id: 121212 },
+    purchase: { checkout: usd(4.99), total: usd(4.99) },
+    user: { ip: "192.0.2.1", email: "player@example.com", id: PLAYER_ID, country: "US", zip: "12345" },
+    transaction: {
+      id: 987654321,
+      external_id: ORDER_ID,
+      payment_method_order_id: "100000000000000001",
+      dry_run: 1,
+      agreement: 1000001,
+      payment_date: "2026-12-30T19:14:37+03:00",
+      payment_method: 1380,
+      payment_method_name: "Bank card",
+    },
+    payment_details: {
+      payment: usd(5.39),
+      payment_method_sum: usd(5.39),
+      xsolla_balance_sum: usd(0),
+      payout: usd(4.45),
+      xsolla_fee: usd(0.27),
+      payment_method_fee: usd(0.27),
+      vat: none,
+      sales_tax: { ...usd(0.4), percent: 8 },
+      direct_wht: none,
+      payout_currency_rate: "1",
+      repatriation_commission: usd(0),
+      country_wht: none,
+      user_acquisition_fee: none,
+    },
+    custom_parameters: { purrnet_order: ORDER_ID },
+  });
+  const result = await xsollaProvider.webhook!(setup().ctx, body, headers);
+  assert.ok(result.ok);
+  assert.deepEqual(result.reply, { status: 204 });
+  assert.deepEqual(result.events, [
+    {
+      type: "paid",
+      orderId: ORDER_ID,
+      payment: {
+        transactionId: "987654321",
+        orderId: ORDER_ID,
+        storeProductId: ORDER_ID,
+        sandbox: true,
+        quantity: 1,
+        paid: { amount: 539, currency: "USD" },
+        charged: { price: { amount: 499, currency: "USD" }, items: null },
+      },
+    },
+  ]);
+});
+
 test("a payment is sandbox when Xsolla's notice says so, never because of what the settings say by then", async () => {
   // The settings may have changed since the checkout: its own mode is kept on the order (`asked.sandbox`).
   const sandboxOf = async (settings: Record<string, string>, transaction: Record<string, unknown>) => {
