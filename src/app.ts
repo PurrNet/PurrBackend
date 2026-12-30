@@ -143,7 +143,7 @@ import {
 } from "./policy.ts";
 import { cleanName, MAX_NAME_LENGTH, nameKey } from "./names.ts";
 import type { AnalyticsSink, BanStore, HostedComputeMonth, ResolveRequest, TelemetryExport } from "./ports.ts";
-import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
+import type { DeployTokenVerifier, FunctionAllowance, FunctionSettingsRecord, HostingAdmission, HostingNotices, OpsNotices, FunctionSettingsStore, PaymentOrder, PaymentSales, PaymentSettingsRecord, PaymentSettingsStore, PolicyStore, UsageMeter } from "./ports.ts";
 import type { HostingLiveAlertStore, HostingNotice, HostingNoticeClaim, HostingNoticeStore, ProjectPurge } from "./ports.ts";
 import { MAX_PENDING_ORDERS, MAX_SCHEDULE_RUNS, ORDER_PENDING_MS } from "./ports.ts";
 import type { ScheduleRun, ScheduleState, ScheduleStore } from "./ports.ts";
@@ -649,6 +649,8 @@ export interface PaymentDeps {
   providers?: readonly PaymentProvider[];
   /** `PURR_BACKEND_PUBLIC_URL`, for webhook URLs and the return page. */
   publicUrl?: string | null;
+  /** The operator's switches (`PURR_BACKEND_PAYMENTS=closing` and its lists). Left out: everything tried may sell. */
+  sales?: PaymentSales;
 }
 
 export interface RequestInfo {
@@ -1504,6 +1506,7 @@ export function createApp(deps: AppDeps): App {
    * finished through us (Steam, test) captures only in `finish`, after the limit is checked again, so its place lapses.
    */
   const heldProviders = paymentProviders.filter((p) => p.flow === "checkout" && !p.finish).map((p) => p.id);
+  const paymentSales: PaymentSales = deps.payments?.sales ?? { closing: false, providers: null, closedProjects: [] };
   const paymentSettings = deps.payments?.settings ?? createMemoryPaymentSettingsStore();
 
   /** The request each store call belongs to: every write through the stores below is noted on it. */
@@ -8287,13 +8290,38 @@ export function createApp(deps: AppDeps): App {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
   }
 
+  /** Whether the operator lets this store sell (`PaymentSales.providers`): named, or tried when none are. */
+  const maySell = (provider: PaymentProvider) => (paymentSales.providers ? paymentSales.providers.includes(provider.id) : provider.untried !== true);
+
+  /**
+   * Refuses a sale the operator closed. A new checkout is refused while payments are closing; a receipt is not, since
+   * its store took the money before we hear of it. A closed store or project starts and redeems nothing.
+   */
+  function requireSelling(project: ProjectContext, provider: PaymentProvider): void {
+    if (paymentSales.closing && provider.flow === "checkout") {
+      throw new HttpError(503, "New purchases are closed on this backend for now; nothing was charged. Purchases already started still finish", { code: "payments_closed" });
+    }
+    if (paymentSales.closedProjects.includes(project.projectId)) {
+      throw new HttpError(503, `Purchases are closed for this project by the operator of this backend; nothing was charged or granted. ${capitalized(supportLine(support))}`, {
+        code: "project_payments_closed",
+      });
+    }
+    if (!maySell(provider)) throw providerClosed(provider);
+  }
+
+  function providerClosed(provider: PaymentProvider): HttpError {
+    return new HttpError(409, `${provider.title} is not available on this backend yet; its settings can be saved, not switched on`, { code: "provider_closed", provider: provider.id });
+  }
+
   /**
    * A provider the project offers now, for this flow: enabled in this scope, and (a provider whose every payment is a
    * sandbox one) not in production. Anything else is the same answer: not available here.
    */
-  async function offeredProvider(project: ProjectContext, id: unknown, flow: "receipt" | "checkout") {
+  async function offeredProvider(project: ProjectContext, id: unknown, flow: "receipt" | "checkout", begun = false) {
     requirePayments();
     const provider = paymentProvider(id);
+    // An order already started still finishes, whatever the operator closed since.
+    if (!begun) requireSelling(project, provider);
     if (provider.flow !== flow) {
       const route = provider.flow === "receipt" ? "redeem" : "checkout";
       throw new HttpError(400, `${provider.title} takes purchases through ${route} (POST .../purchases/${route}), not this route`, {
@@ -8847,7 +8875,7 @@ export function createApp(deps: AppDeps): App {
     const late = order.state === "failed" && order.storeRef !== null &&
       (await inventory.orders(owner, subject.playerId, { at: order.createdAt, id }))[0]?.state === "pending";
     if (order.state !== "pending" && !late) throw new HttpError(409, `The order is ${order.state}; nothing was changed`, { code: "order_closed", state: order.state });
-    const { provider, ctx } = await offeredProvider(subject.project, order.provider, "checkout");
+    const { provider, ctx } = await offeredProvider(subject.project, order.provider, "checkout", true);
     const finish = provider.finish;
     if (!finish) throw new HttpError(400, `${provider.title} tells us itself when an order is paid: there is nothing to finish`, { code: "not_finishable" });
     const { catalog } = await itemCatalogOf(owner);
@@ -8963,6 +8991,7 @@ export function createApp(deps: AppDeps): App {
     for (const provider of paymentProviders) {
       if (!stored.get(provider.id)?.enabled || !provider.platforms.includes(platform as ClientPlatform)) continue;
       if (provider.sandboxOnly && project.scope === DEFAULT_SCOPE) continue;
+      if (paymentSales.closing || paymentSales.closedProjects.includes(project.projectId) || !maySell(provider)) continue;
       const products = (catalog.products ?? []).flatMap((p): Record<string, unknown>[] => {
         const entry = p.stores[provider.id];
         if (entry === undefined) return [];
@@ -8987,6 +9016,7 @@ export function createApp(deps: AppDeps): App {
         flow: p.flow,
         platforms: p.platforms,
         sandboxOnly: p.sandboxOnly === true,
+        available: maySell(p),
         settings: p.settings,
         productSchema: p.productSchema,
       })),
@@ -9090,6 +9120,8 @@ export function createApp(deps: AppDeps): App {
       flow: provider.flow,
       platforms: provider.platforms,
       sandboxOnly: provider.sandboxOnly === true,
+      // False: the operator does not let this store sell (`provider_closed` when switched on).
+      available: maySell(provider),
       configured: setup !== null,
       enabled: setup?.record.enabled ?? false,
       settings: setup?.plain ?? {},
@@ -9192,6 +9224,7 @@ export function createApp(deps: AppDeps): App {
         else side[name] = value;
       }
       const enabled = (body.enabled as boolean | undefined) ?? current?.record.enabled ?? false;
+      if (enabled && !maySell(provider) && !current?.record.enabled) throw providerClosed(provider);
       if (enabled) {
         const missing = provider.settings.filter((f) => f.required && (f.secret ? secrets : plain)[f.name] === undefined).map((f) => f.name);
         if (missing.length > 0) {

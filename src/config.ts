@@ -1,6 +1,8 @@
 import { X509Certificate } from "node:crypto";
 import { isIP } from "node:net";
 import { resolve } from "node:path";
+import { PAYMENT_PROVIDERS } from "./payments/registry.ts";
+import type { PaymentSales } from "./ports.ts";
 import { readSealingKey } from "./seal.ts";
 
 // Everything the environment decides, validated before anything starts. A
@@ -54,8 +56,14 @@ import { readSealingKey } from "./seal.ts";
 //                                   never changed.
 //   PURR_BACKEND_PAYMENTS_KEY       its older name, still read when PURR_BACKEND_SEALING_KEY is unset. Both set to
 //                                   different keys stops the start.
-//   PURR_BACKEND_PAYMENTS           "on": payments on (needs the sealing key). Unset, empty or "off": off, every payment
-//                                   route and webhook 503 whatever the sealing key; anything else stops the start.
+//   PURR_BACKEND_PAYMENTS           "on": payments on (needs the sealing key). "closing": no new checkout starts, while
+//                                   what was started still finishes and stores' notifications and refunds are heard: the
+//                                   way to turn payments off (then "off" some days later). Unset, empty or "off": off,
+//                                   every payment route and webhook 503; anything else stops the start.
+//   PURR_BACKEND_PAYMENTS_PROVIDERS the stores that may sell, by id, comma-separated (steam,stripe). Unset: every store
+//                                   but those nobody has tried yet (`PaymentProvider.untried`).
+//   PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS  project ids that may sell nothing. A closed store or project starts no
+//                                   checkout and redeems no receipt; its notifications and refunds are still heard.
 //   PURR_BACKEND_FUNCTIONS_LOCAL_ENDPOINTS  "on": function endpoints may be http on this machine (npm run demo). Only
 //                                   with HOST on this machine; anything else stops the start.
 //   PURR_BACKEND_PUBLIC_URL         where stores reach this service (webhook URLs, the return page); https unless it
@@ -171,6 +179,8 @@ export interface Config {
    * the sealing key too, so the key alone must never turn payments on.
    */
   paymentsKey: Buffer | null;
+  /** What is sold while payments are on (`PURR_BACKEND_PAYMENTS=closing`, `..._PROVIDERS`, `..._CLOSED_PROJECTS`). */
+  paymentSales: PaymentSales;
   /** Local development only: function endpoints may be http on this machine (`PURR_BACKEND_FUNCTIONS_LOCAL_ENDPOINTS`). */
   functionsLocalEndpoints: boolean;
   /** Local development only: hosted functions are built and run on this machine (`PURR_BACKEND_DEV_HOSTING`). */
@@ -212,15 +222,31 @@ function loadSealingKey(env: Record<string, string | undefined>): Buffer | null 
 }
 
 /**
- * `PURR_BACKEND_PAYMENTS`: `on` turns payments on, unset, empty or `off` leaves them off; anything else stops the start
- * (fail closed: a typo never turns them on, and never leaves an operator thinking they are). On needs the sealing key.
+ * `PURR_BACKEND_PAYMENTS`: `on` turns payments on, `closing` too but starts no new checkout, unset, empty or `off` leaves
+ * them off; anything else stops the start (fail closed: a typo never turns them on, and never leaves an operator thinking
+ * they are). On and closing need the sealing key.
  */
 function loadPaymentsKey(env: Record<string, string | undefined>, sealingKey: Buffer | null): Buffer | null {
   const raw = env.PURR_BACKEND_PAYMENTS;
   if (raw === undefined || raw === "" || raw === "off") return null;
-  if (raw !== "on") throw new Error('PURR_BACKEND_PAYMENTS must be "on" or "off" (unset is off)');
-  if (!sealingKey) throw new Error("PURR_BACKEND_PAYMENTS=on needs PURR_BACKEND_SEALING_KEY: the stores' secrets are sealed with it");
+  if (raw !== "on" && raw !== "closing") throw new Error('PURR_BACKEND_PAYMENTS must be "on", "closing" or "off" (unset is off)');
+  if (!sealingKey) throw new Error(`PURR_BACKEND_PAYMENTS=${raw} needs PURR_BACKEND_SEALING_KEY: the stores' secrets are sealed with it`);
   return sealingKey;
+}
+
+/** The operator's switches over what is sold while payments are on (`PaymentSales`). A name that is not one stops the start. */
+function loadPaymentSales(env: Record<string, string | undefined>): PaymentSales {
+  const listOf = (raw: string | undefined) => (raw ?? "").split(",").map((entry) => entry.trim()).filter(Boolean);
+  const known = PAYMENT_PROVIDERS.map((p) => p.id);
+  const providers = listOf(env.PURR_BACKEND_PAYMENTS_PROVIDERS);
+  if (providers.some((id) => !known.includes(id))) {
+    throw new Error(`PURR_BACKEND_PAYMENTS_PROVIDERS must be a comma-separated list of ${known.join(", ")}`);
+  }
+  const closedProjects = listOf(env.PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS);
+  if (closedProjects.some((id) => !/^[A-Za-z0-9-]{1,64}$/.test(id))) {
+    throw new Error("PURR_BACKEND_PAYMENTS_CLOSED_PROJECTS must be a comma-separated list of project ids");
+  }
+  return { closing: env.PURR_BACKEND_PAYMENTS === "closing", providers: providers.length > 0 ? providers : null, closedProjects };
 }
 
 function loadPublicUrl(env: Record<string, string | undefined>): string | null {
@@ -628,6 +654,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     clientIpHeader: header,
     sealingKey,
     paymentsKey: loadPaymentsKey(env, sealingKey),
+    paymentSales: loadPaymentSales(env),
     functionsLocalEndpoints: loadFunctionsLocalEndpoints(env, host),
     devHosting: loadDevHosting(env, host),
     publicUrl: loadPublicUrl(env),

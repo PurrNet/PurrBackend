@@ -232,6 +232,11 @@ export interface PaymentProvider {
    * app refuses to start a checkout with it there. Optional; left out, the provider says per payment (`sandbox`).
    */
   sandboxOnly?: boolean;
+  /**
+   * Nobody has bought through it for real yet: it cannot be switched on until the operator names it
+   * (`PURR_BACKEND_PAYMENTS_PROVIDERS`). Removed once it was tried against its live store.
+   */
+  untried?: boolean;
   /** The settings a studio fills in. */
   settings: readonly ProviderSettingField[];
   /**

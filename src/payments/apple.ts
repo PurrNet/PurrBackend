@@ -317,6 +317,7 @@ export function createAppleProvider(options: { roots: readonly string[] }): Paym
     id: "apple",
     title: "Apple App Store",
     flow: "receipt",
+    untried: true,
     // macOS StoreKit 2 signs the same way, but "desktop" also means Windows and Linux builds, which cannot buy here.
     platforms: ["ios"],
     buyerToken: "uuid",

@@ -327,7 +327,7 @@ const app = createApp({
   // The egress proxy's addresses: hosted functions' requests, held by their grants' budgets.
   hostingEgressAddresses: config.hostingEgressAddresses,
   // Payments: off (503 payments_unavailable) unless PURR_BACKEND_PAYMENTS=on, whatever the sealing key. Stores are reached only through this.
-  payments: { key: config.paymentsKey, http: createPaymentHttp(), settings: paymentSettings, publicUrl: config.publicUrl },
+  payments: { key: config.paymentsKey, http: createPaymentHttp(), settings: paymentSettings, publicUrl: config.publicUrl, sales: config.paymentSales },
   // Cloud code: off (503 functions_unavailable) without the sealing key. Studios' endpoints are reached only through
   // the outbound helper (public addresses only, pinned to the address checked).
   functions: {
@@ -515,7 +515,7 @@ console.log(`[backend] client address from: ${config.clientIpHeader ?? "socket"}
 console.log(`[backend] rate limits: ${limits}`);
 console.log(`[backend] usage: ${usage ? "reported to the website every 15s" : "not reported (local identity)"}`);
 console.log(`[backend] analytics: ${analytics ? "sent to the website's Telemetry every 5s" : "not sent (local identity)"}`);
-console.log(`[backend] payments: ${config.paymentsKey ? `on${config.publicUrl ? `, webhooks at ${config.publicUrl}` : ", no PURR_BACKEND_PUBLIC_URL (no webhooks)"}` : "off (PURR_BACKEND_PAYMENTS is not on)"}`);
+console.log(`[backend] payments: ${config.paymentsKey ? `${config.paymentSales.closing ? "closing (no new checkout starts)" : "on"}${config.publicUrl ? `, webhooks at ${config.publicUrl}` : ", no PURR_BACKEND_PUBLIC_URL (no webhooks)"}` : "off (PURR_BACKEND_PAYMENTS is not on)"}`);
 console.log(
   `[backend] functions: ${config.sealingKey ? "on" : "off (no PURR_BACKEND_SEALING_KEY)"}${config.functionsLocalEndpoints ? ", local http endpoints allowed (development)" : ""}`
 );

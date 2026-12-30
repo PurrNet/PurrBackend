@@ -1807,6 +1807,19 @@ export interface PaymentOrder {
   updatedAt: string;
 }
 
+/**
+ * The operator's switches over what is sold while payments are on. None of them stops what was begun: a checkout still
+ * finishes, and a store's notifications and refunds are always heard.
+ */
+export interface PaymentSales {
+  /** No new checkout starts anywhere. A receipt is still redeemed: its store took the money before we hear of it. */
+  closing: boolean;
+  /** The stores that may sell (checkouts and receipts), or null: every one but those nobody has tried (`untried`). */
+  providers: readonly string[] | null;
+  /** Projects that may sell nothing (checkouts and receipts). */
+  closedProjects: readonly string[];
+}
+
 /** A checkout's completion: the store confirmed the payment (`VerifiedPayment`). */
 export interface OrderCompletion {
   id: string;
